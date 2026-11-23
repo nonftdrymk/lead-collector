@@ -305,12 +305,9 @@ def main():
             n_skip += 1
             continue
         company, brand = pick(r, COL_COMPANY), pick(r, COL_BRAND)
-        key = url.lower().rstrip("/")
-        if key in done:   # 같은 본부의 여러 브랜드가 같은 홈페이지를 쓰면 한 번만 방문
-            rec = dict(done[key], brand=brand)
-        else:
-            rec = find_company(url, company, brand)
-            done[key] = rec
+        if url not in done:
+            done[url] = find_company(url, company, brand)
+        rec = dict(done[url], company=company or urlparse(url).netloc, brand=brand, url=url)
         # 상세 근거 파일: 브랜드관리번호가 있으면 그걸로 (회사명이 같아도 덮어쓰지 않게)
         fname = safe_name((r.get("브랜드관리번호") or "").strip() or f"{rec['company']}_{brand}")
         (outdir / f"{fname}.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -319,7 +316,7 @@ def main():
                           {rec.get("url", "")})
         # 입력 CSV의 회사명·브랜드·URL 외 컬럼(관리번호 등)은 컬럼명 그대로 결과에 따라붙임 (빈 값도 유지)
         passthrough = {k: (r.get(k) or "").strip() for k in r.keys() if k and k.strip().lower() not in skip_cols}
-        summary.append({
+        result = {
             "자동화_상태": {"ok": "ok", "no_contact_found": "no_contact", "blocked_or_spa": "blocked"}.get(rec["status"], rec["status"]),
             "자동화_전화": "; ".join(rec["phones"][:3]),
             "자동화_이메일": "; ".join(e["email"] for e in rec["emails"]),
@@ -331,8 +328,10 @@ def main():
             # 내부용 (시트 미반영, 연동 참고)
             "company": rec["company"], "brand": brand, "method": rec["method"],
             "dual_role": (rec["officer"] or {}).get("dual_role", ""), "ceo": rec.get("ceo"),
-            **passthrough,
-        })
+        }
+        for column, value in passthrough.items():
+            result.setdefault(column, value)
+        summary.append(result)
         print(f"[{rec['status']}] {rec['company']} / {brand} method={rec['method']} emails={len(rec['emails'])} officer={rec['officer'] and rec['officer']['name']}")
     if n_skip:
         print(f"(홈페이지가 비어 있어 건너뛴 행: {n_skip}개)")
