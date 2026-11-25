@@ -34,7 +34,7 @@ git switch main && git pull && git switch -c feat/작업이름
 ## 3. PR · main 규칙
 
 - main에 직접 push하지 않습니다. 모든 변경은 PR로 올립니다.
-- 리뷰어는 최소 1명입니다.
+- 머지는 관리자(레포 담당자)가 확인 후 진행합니다.
 - 시트 반영 로직(`sync_sheet.py` 등)을 바꾼 PR에는 미리보기(`--apply` 없이 실행) 결과를 PR 본문에 첨부합니다.
 - 머지는 **Squash merge**로 합니다.
 - PR 제목도 커밋 규칙(`feat: …`, `fix: …`)을 따릅니다.
@@ -56,5 +56,5 @@ git switch main && git pull && git switch -c feat/작업이름
 
 GitHub → Settings → Branches → `main` 보호 규칙:
 
-- Require a pull request before merging (승인 1명)
+- Require a pull request before merging (승인 인원 0명)
 - 직접 push 금지
