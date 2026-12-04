@@ -9,9 +9,24 @@ import types
 
 import transform as T
 import sources
+from collect_myfranchise import changed_fields
+
+
+def test_myfranchise_company_changes():
+    for old, new in (("(주)명진푸드", "㈜명진푸드"), ("(주)트리고", "주식회사 트리고"),
+                     ("명진 푸드 (주)", "㈜명진푸드"), ("명진 푸드", "명진푸드")):
+        assert changed_fields({"본사명": old}, {"본사명": new}) == ""
+
+    old = {"본사명": "(주)트리고", "본사ID": "A", "표시매장수(개)": 5}
+    new = {"본사명": "㈜트리고", "본사ID": "B", "표시매장수(개)": 6}
+    assert changed_fields(old, new).splitlines() == ["본사ID: A → B", "표시매장수(개): 5 → 6"]
+    for old, new in (("(주)명진푸드", "㈜명진식품"), ("명진푸드", "(주)명진푸드"),
+                     ("(유)명진푸드", "(주)명진푸드"), ("에이&비", "에이비")):
+        assert changed_fields({"본사명": old}, {"본사명": new}) == f"본사명: {old} → {new}"
 
 
 def test_units():
+    test_myfranchise_company_changes()
     assert T.norm_company("(주)다날에프엔비") == T.norm_company("다날 에프엔비 주식회사")
     assert T.norm_brand("달콤.엔(Dal.Komm.N)") == "달콤엔"
     assert T.split_brands("원할머니, 박가부대") == ["원할머니", "박가부대"]

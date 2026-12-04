@@ -474,13 +474,24 @@ def comparison_value(field, value):
     return value
 
 
+def company_name_for_history(value):
+    """본사명 비교용 표기. 실제 상호와 법인 전환을 구분할 수 있게 법인 표시는 남긴다."""
+    name = re.sub(r"㈜|\(주\)|（주）", "주식회사", "".join(str(value).split()))
+    if name.endswith("주식회사"):
+        return "주식회사" + name.removesuffix("주식회사")
+    return name
+
+
 def changed_fields(old, record):
     changes = []
     for field in COMPARE_FIELDS:
         before = comparison_value(field, old.get(field))
         after = comparison_value(field, record.get(field))
-        if before is not None and after is not None and before != after:
-            changes.append(f"{field}: {before} → {after}")
+        if before is None or after is None or before == after:
+            continue
+        if field == "본사명" and company_name_for_history(before) == company_name_for_history(after):
+            continue
+        changes.append(f"{field}: {before} → {after}")
     return "\n".join(changes)
 
 
