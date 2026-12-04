@@ -21,6 +21,8 @@
     3. 다르면 국세청 사업자 상태조회 → 한쪽만 폐업이면 살아 있는 쪽 1줄, 폐업 쪽은 '이전 가맹본부' 칸에
     4. 둘 다 계속사업자면 → 2줄 + 비고 '본부 확인필요' (사람이 확인)
        규칙에 없는 경우(휴업, 둘 다 폐업, 조회 실패)도 지우지 않고 4번처럼 2줄 + '본부 확인필요'
+    5. (4번 중) 대표자 같음 + 개인·법인 짝 + 법인 사업자등록일이 더 나중 → 법인 1줄,
+       개인은 '이전 가맹본부' 칸, 비고 '개인→법인 전환으로 정리' (12/4 지은님 OK)
     본부 2곳 이상 브랜드 줄에는 '사업자상태' 칸에 국세청 조회 결과를 남긴다 (어떤 경우였는지 확인용)
     국세청 API: 공공데이터포털 15081808 활용신청 필요 (인증키는 DATA_GO_KR_KEY 그대로)
 """
@@ -95,6 +97,24 @@ def nts_status(brnos):
     return out
 
 
+def personal_to_corp(g, st):
+    """규칙 5: 둘 다 계속사업자 + 대표자 같음 + 개인(10)·법인(11) 짝 + 법인 사업자등록일이 더 나중
+    → (남길 법인 줄, 지울 개인 줄). 아니면 None"""
+    if len(g) != 2 or not (st == "계속사업자").all():
+        return None
+    reps = g["jnghdqrtrsRprsvNm"].fillna("").str.replace(" ", "")
+    if reps.iloc[0] == "" or reps.nunique() != 1:
+        return None
+    code = g["indvdlCorpSeCd"].fillna("")
+    if sorted(code) != ["10", "11"]:
+        return None
+    corp, pers = g.index[code == "11"][0], g.index[code == "10"][0]
+    d_corp, d_pers = g.at[corp, "bzmnRgsDate"], g.at[pers, "bzmnRgsDate"]
+    if pd.isna(d_corp) or pd.isna(d_pers) or not str(d_corp) > str(d_pers):
+        return None                                   # 개인이 나중이거나 같은 날 → 확인필요 유지
+    return corp, pers
+
+
 def resolve_two_hq(ftc):
     """같은 브랜드관리번호에 본부가 2곳 이상인 줄 정리 (지은님 규칙 1~4)"""
     ftc["이전 가맹본부"] = pd.NA
@@ -125,6 +145,12 @@ def resolve_two_hq(ftc):
             ftc.at[keep, "이전 가맹본부"] = " / ".join(closed["jnghdqrtrsConmNm"].dropna())
             drop += list(closed.index)
             log.append((no, name, f"3. 한쪽 폐업 → 계속사업자 1줄 ({states})"))
+        elif corp := personal_to_corp(g, st):                             # 규칙 5 (12/4 지은님 OK)
+            keep, gone = corp
+            ftc.at[keep, "이전 가맹본부"] = g.at[gone, "jnghdqrtrsConmNm"]
+            ftc.at[keep, "비고"] = "개인→법인 전환으로 정리"
+            drop.append(gone)
+            log.append((no, name, f"5. 개인→법인 전환 → 법인 1줄 ({states})"))
         else:                                                             # 규칙 4 (+ 규칙에 없는 경우)
             ftc.loc[g.index, "비고"] = "본부 확인필요"
             log.append((no, name, f"4. 2줄 + 본부 확인필요 ({states})"))
@@ -196,7 +222,7 @@ def main():
     print(f"  본부 2곳 이상이라 2줄 이상 남은 브랜드: {ftc['브랜드관리번호'].duplicated().sum()}개")
     for no, name, how in two_hq_log:
         print(f"    {no} {name}: {how}")
-    print(f"  규칙별 브랜드 수: { {k: sum(1 for *_, h in two_hq_log if h.startswith(k)) for k in '1234'} }")
+    print(f"  규칙별 브랜드 수: { {k: sum(1 for *_, h in two_hq_log if h.startswith(k)) for k in '12345'} }")
     chk = ftc[ftc["비고"] == "본부 확인필요"]
     print(f"  '본부 확인필요' {len(chk):,}줄의 사업자상태: {chk['사업자상태'].value_counts().to_dict()}")
     print(f"  본부 정보 못 붙은 줄: {int(ftc['소재지주소'].isna().sum())}")
