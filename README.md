@@ -12,6 +12,24 @@
 | `dump_apis.py` | API 원본 응답을 한글 컬럼명으로 엑셀 저장 (데이터 확인용) |
 | `test_offline.py` | API 키 없이 로직만 시험 |
 
+## 통합 CSV
+
+공정위 담당자가 준비한 `output/ftc.csv`와 마이프차 담당자가 준비한
+`output/myfranchise.csv`를 입력으로 받아 `output/통합.csv`를 만듭니다.
+두 원본은 이 통합 단계에서 다시 수집하거나 변경하지 않습니다.
+
+```bash
+python export_integrated.py
+python export_integrated.py --ftc /경로/ftc.csv --myfranchise /경로/myfranchise.csv
+python export_integrated.py --apply  # Google Sheets의 '통합' 탭만 갱신
+```
+
+브랜드관리번호를 우선 사용하고, 양쪽 입력에 사업자번호가 있을 때만
+사업자번호와 정규화한 브랜드명으로 보조 매칭합니다. 한쪽에만 있는 브랜드도 남기며,
+겹치는 칼럼은 값이 같으면 하나로, 다르면 `(마이프차)` 칼럼을 추가해 보존합니다.
+실행할 때마다 통합 탭의 내용을 교체해 같은 브랜드가 누적되지 않게 하고,
+기존 칼럼 순서를 유지한 채 새 칼럼을 뒤에 추가합니다. CSV와 함께 `output/YY년 M월/통합.xlsx`도 저장합니다.
+
 ## 한눈에 보기
 
 ```bash
