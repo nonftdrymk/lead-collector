@@ -3,7 +3,9 @@
     python collect_myfranchise.py          # 전체 수집 → output/myfranchise_YYYYmmdd_HHMM.csv (+ myfranchise_latest.csv)
     python collect_myfranchise.py --limit 1 # 업종 1개만 (시험용)
     python collect_myfranchise.py --raw     # 중단·종료 포함 검색 응답 → output/myfranchise.csv
-    python collect_myfranchise.py --refresh-xlsx --baseline 본사DB.xlsx  # 브랜드·본사 이력 엑셀
+    python collect_myfranchise.py --refresh-xlsx --baseline 본사DB.xlsx  # 로컬 미리보기
+    python collect_myfranchise.py --refresh-xlsx --baseline 본사DB.xlsx --sheet-url URL --apply
+        # 구글의 new 0-1. 마이프차 영업시트·본사DB 두 탭을 갱신
     python collect_myfranchise.py --check-query browser.graphql  # 브라우저 조회 쿼리 비교
 
 - 사이트의 브랜드 탐색 화면이 브라우저에서 보내는 공개 검색 요청(franchiseSearch)과 같은 조건으로 받는다.
@@ -297,6 +299,30 @@ def as_date(value):
     return value or None
 
 
+def history_rows(rows, title, id_field):
+    rows = iter(rows)
+    fields = [ALIASES.get(f, f) for f in next(rows, ())]
+    if len(fields) != len(set(fields)) or id_field not in fields:
+        raise ValueError(f"{title}: 유효한 ID 헤더가 필요합니다")
+    result = {}
+    for values in rows:
+        row = dict(zip(fields, values))
+        key = row.get(id_field)
+        if not key:
+            if any(value not in ("", None) for value in values):
+                raise ValueError(f"{title}: {id_field}가 빈 데이터 행이 있습니다")
+            continue
+        if key in result:
+            raise ValueError(f"{title}: {id_field}가 중복됩니다")
+        for field in DATE_FIELDS & row.keys():
+            row[field] = as_date(row[field])
+        if "탐색 상태" in row:
+            state = row["탐색 상태"]
+            row["탐색 상태"] = STATE_ALIASES.get(state, state)
+        result[key] = row
+    return result
+
+
 def read_history_sheets(path, titles, id_field):
     from openpyxl import load_workbook
 
@@ -304,45 +330,31 @@ def read_history_sheets(path, titles, id_field):
     result = {}
     try:
         for title in titles:
-            rows = iter(book[title].values)
-            fields = [ALIASES.get(f, f) for f in next(rows)]
-            if len(fields) != len(set(fields)) or id_field not in fields:
-                raise ValueError(f"{title}: 유효한 브랜드 헤더가 필요합니다")
-            for values in rows:
-                row = dict(zip(fields, values))
-                key = row.get(id_field)
-                if not key:
-                    if any(value not in ("", None) for value in values):
-                        raise ValueError(f"{title}: {id_field}가 빈 데이터 행이 있습니다")
-                    continue
-                if key in result:
-                    raise ValueError(f"{title}: {id_field}가 중복됩니다")
-                for field in DATE_FIELDS:
-                    if field in row:
-                        row[field] = as_date(row[field])
-                if "탐색 상태" in row:
-                    state = row["탐색 상태"]
-                    row["탐색 상태"] = STATE_ALIASES.get(state, state)
-                result[key] = row
+            rows = history_rows(book[title].values, title, id_field)
+            if result.keys() & rows.keys():
+                raise ValueError(f"{title}: 다른 탭과 {id_field}가 중복됩니다")
+            result.update(rows)
     finally:
         book.close()
     return result
 
 
-def load_history(baseline, previous, baseline_tabs, previous_tab, id_field):
+def load_history(baseline, previous, baseline_tabs, previous_tab, id_field, *, sheet_rows=None):
     initial = read_history_sheets(baseline, baseline_tabs, id_field)
     history = {
         key: {**row, "최초수집일": row["수집일"], "최종확인일": row["수집일"]}
         for key, row in initial.items()
     }
-    if previous:
-        for key, row in read_history_sheets(previous, [previous_tab], id_field).items():
-            first = history.get(key, {}).get("최초수집일")
-            row.update({
-                "최초수집일": first or row.get("최초수집일") or row.get("수집일"),
-                "최종확인일": row.get("최종확인일") or row.get("수집일"),
-            })
-            history[key] = row
+    latest = sheet_rows if sheet_rows is not None else (
+        read_history_sheets(previous, [previous_tab], id_field) if previous else {}
+    )
+    for key, row in latest.items():
+        first = history.get(key, {}).get("최초수집일")
+        history[key] = {
+            **row,
+            "최초수집일": first or row.get("최초수집일") or row.get("수집일"),
+            "최종확인일": row.get("최종확인일") or row.get("수집일"),
+        }
     if any(not all(isinstance(row.get(field), dt.date) for field in HISTORY_FIELDS[:2])
            for row in history.values()):
         raise ValueError("기존 자료의 최초수집일 또는 최종확인일을 확인할 수 없습니다")
@@ -484,17 +496,148 @@ def company_records(brands, history, today):
         ]))
 
 
+GOOGLE_TABS = (
+    ("브랜드DB", "new 0-1. 마이프차 영업시트", "브랜드ID"),
+    ("본사DB", "본사DB", "본사ID"),
+)
+
+
+def export_tables(brands, companies):
+    extra = sorted(set().union(*(set(row) for row in brands)) - set(BRAND_FIELDS) -
+                   set(HISTORY_FIELDS) - {"수집일", "가맹중단표시", "가맹종료표시"})
+    return ((BRAND_FIELDS + HISTORY_FIELDS + extra, brands), (HQ_FIELDS, companies))
+
+
+def sheet_value(value):
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    if isinstance(value, dt.date):
+        return value.isoformat()
+    return "" if value is None else value
+
+
+def google_snapshot(spreadsheet):
+    titles = {title for _, title, _ in GOOGLE_TABS}
+    targets = {sheet.title: sheet for sheet in spreadsheet.worksheets() if sheet.title in titles}
+    return {
+        title: (sheet.id, sheet.get_all_values(value_render_option="UNFORMATTED_VALUE"))
+        for title, sheet in targets.items()
+    }
+
+
+def publish_google(spreadsheet, before, brands, companies):
+    from uuid import uuid4
+    from openpyxl.utils import get_column_letter
+
+    if google_snapshot(spreadsheet) != before:
+        raise ValueError("구글 대상 탭이 수집 중에 변경됐습니다. 다시 실행하세요")
+    temporary = []
+    requests = []
+    try:
+        for (_, title, _), (fields, rows) in zip(GOOGLE_TABS, export_tables(brands, companies), strict=True):
+            width = len(fields)
+            height = len(rows) + 1
+            stage_title = f"_마이프차_갱신_{uuid4().hex}"
+            reply = spreadsheet.batch_update({"requests": [{"addSheet": {"properties": {
+                "title": stage_title, "hidden": True,
+                "gridProperties": {"rowCount": height, "columnCount": width, "frozenRowCount": 1},
+            }}}]})
+            stage_id = reply["replies"][0]["addSheet"]["properties"]["sheetId"]
+            temporary.append((stage_title, stage_id))
+            stage = spreadsheet.get_worksheet_by_id(stage_id)
+
+            values = [fields, *[[sheet_value(row.get(field)) for field in fields] for row in rows]]
+            # Stay below the recommended request size even when a company owns many brands.
+            cursor = 0
+            while cursor < height:
+                end = min(cursor + 1500, height)
+                while len(json.dumps(values[cursor:end], ensure_ascii=False).encode("utf-8")) > 1_500_000:
+                    end = cursor + (end - cursor) // 2
+                    if end <= cursor:
+                        raise ValueError(f"{title}: 한 행이 업로드 크기 한도를 넘습니다")
+                address = f"A{cursor + 1}:{get_column_letter(width)}{end}"
+                batch = values[cursor:end]
+                stage.update(values=batch, range_name=address, value_input_option="RAW")
+                saved = stage.get(address, value_render_option="UNFORMATTED_VALUE")
+                if len(saved) != len(batch) or any(
+                    row + [""] * (width - len(row)) != expected
+                    for row, expected in zip(saved, batch, strict=True)
+                ):
+                    raise ValueError(f"{title}: 임시 탭에 쓴 값 검증 실패 ({address})")
+                cursor = end
+            print(f"{title}: {len(rows):,}행 업로드 및 검증 완료", flush=True)
+
+            area = {"startRowIndex": 0, "startColumnIndex": 0, "endRowIndex": height, "endColumnIndex": width}
+            stage_range = {"sheetId": stage_id, **area}
+            if title in before:
+                target_id = before[title][0]
+                dest = {"sheetId": target_id, **area}
+                requests.extend([
+                    {"clearBasicFilter": {"sheetId": target_id}},
+                    {"updateSheetProperties": {"properties": {
+                        "sheetId": target_id,
+                        "gridProperties": {"rowCount": height, "columnCount": width,
+                                           "frozenRowCount": 1, "frozenColumnCount": min(2, width)},
+                    }, "fields": "gridProperties(rowCount,columnCount,frozenRowCount,frozenColumnCount)"}},
+                    {"updateCells": {"range": dest, "fields": "userEnteredValue"}},
+                    {"copyPaste": {"source": stage_range, "destination": dest, "pasteType": "PASTE_VALUES"}},
+                    {"deleteSheet": {"sheetId": stage_id}},
+                ])
+            else:
+                target_id = stage_id
+                dest = stage_range
+                requests.append({"updateSheetProperties": {
+                    "properties": {"sheetId": target_id, "title": title, "hidden": False,
+                                   "gridProperties": {"frozenColumnCount": min(2, width)}},
+                    "fields": "title,hidden,gridProperties.frozenColumnCount",
+                }})
+            requests.extend([
+                {"setBasicFilter": {"filter": {"range": dest}}},
+                {"repeatCell": {
+                    "range": {**dest, "endRowIndex": 1},
+                    "cell": {"userEnteredFormat": {
+                        "textFormat": {"bold": True, "foregroundColor": {"red": 1, "green": 1, "blue": 1}},
+                        "backgroundColor": {"red": 0.14, "green": 0.23, "blue": 0.31},
+                    }},
+                    "fields": "userEnteredFormat(textFormat,backgroundColor)",
+                }},
+            ])
+        if google_snapshot(spreadsheet) != before:
+            raise ValueError("구글 대상 탭이 업로드 중에 변경됐습니다. 다시 실행하세요")
+        # Google applies this batch atomically to both destination tabs.
+        spreadsheet.batch_update({"requests": requests})
+    except Exception:
+        # A response can fail after the server committed. Only remove sheets still bearing
+        # the private staging title, never a tab that has been published.
+        try:
+            stages = {(sheet.title, sheet.id) for sheet in spreadsheet.worksheets()}
+            stale = [{"deleteSheet": {"sheetId": sid}} for name, sid in temporary if (name, sid) in stages]
+            if stale:
+                spreadsheet.batch_update({"requests": stale})
+        except Exception as cleanup_error:
+            print(f"구글 임시 탭 정리 실패: {type(cleanup_error).__name__}", file=sys.stderr)
+        raise
+    published = {sheet.title: sheet for sheet in spreadsheet.worksheets()}
+    if any(title not in published for _, title, _ in GOOGLE_TABS):
+        raise ValueError("반영 후 구글 대상 탭을 확인할 수 없습니다")
+    for (_, title, _), (fields, rows) in zip(GOOGLE_TABS, export_tables(brands, companies), strict=True):
+        sheet = published[title]
+        width = get_column_letter(len(fields))
+        first = sheet.get(f"A1:{width}1", value_render_option="UNFORMATTED_VALUE")
+        last = sheet.get(f"A{len(rows) + 1}", value_render_option="UNFORMATTED_VALUE")
+        if sheet.row_count != len(rows) + 1 or (not first or first[0] != fields) or not rows or last != [[rows[-1][fields[0]]]]:
+            raise ValueError(f"{title}: 반영 후 머리글 또는 마지막 행 확인 실패")
+        print(f"{title} → {spreadsheet.url.split('#')[0]}#gid={sheet.id}")
+
+
 def write_workbook(path, brands, companies):
     from openpyxl import Workbook
     from openpyxl.cell import WriteOnlyCell
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
-    extra = sorted(set().union(*(set(row) for row in brands)) - set(BRAND_FIELDS) -
-                   set(HISTORY_FIELDS) - {"수집일", "가맹중단표시", "가맹종료표시"})
-    brand_fields = BRAND_FIELDS + HISTORY_FIELDS + extra
     book = Workbook(write_only=True)
-    for name, fields, rows in (("브랜드DB", brand_fields, brands), ("본사DB", HQ_FIELDS, companies)):
+    for (name, _, _), (fields, rows) in zip(GOOGLE_TABS, export_tables(brands, companies), strict=True):
         sheet = book.create_sheet(name)
         sheet.freeze_panes = "C2"
         sheet.sheet_view.showGridLines = False
@@ -564,10 +707,28 @@ def refresh_workbook(args):
     if args.previous and args.output.exists() and args.previous.resolve() != args.output.resolve():
         raise SystemExit("출력 파일이 이미 있습니다. 그 파일을 직전 자료로 사용하려면 --previous를 빼세요")
 
-    previous = args.previous or (args.output if args.output.exists() else None)
+    spreadsheet, baseline_sheets = None, {}
+    if args.apply:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+        if not Path(os.environ.get("GOOGLE_SA_JSON") or ".").is_file():
+            raise SystemExit("GOOGLE_SA_JSON에 편집 권한이 있는 서비스 계정 키 파일 경로가 필요합니다.")
+        from sync_sheet import open_gsheet
+        spreadsheet, _ = open_gsheet(args.sheet_url)
+        baseline_sheets = google_snapshot(spreadsheet)
+        if args.previous and baseline_sheets:
+            raise SystemExit("구글 대상 탭이 이미 있습니다. 이전 이력은 구글시트에서 읽으므로 --previous를 빼세요.")
+    previous = args.previous or (args.output if args.output.exists() and not args.apply else None)
+    google_history = {
+        workbook_tab: history_rows(baseline_sheets[title][1], title, id_field)
+        for workbook_tab, title, id_field in GOOGLE_TABS if title in baseline_sheets
+    }
     history = load_history(args.baseline, previous,
-                           ["브랜드DB(현재탐색)", "가맹중단종료이력"], "브랜드DB", "브랜드ID")
-    company_history = load_history(args.baseline, previous, ["전체본사DB"], "본사DB", "본사ID")
+                           ["브랜드DB(현재탐색)", "가맹중단종료이력"], "브랜드DB", "브랜드ID",
+                           sheet_rows=google_history.get("브랜드DB"))
+    company_history = load_history(args.baseline, previous, ["전체본사DB"], "본사DB", "본사ID",
+                                   sheet_rows=google_history.get("본사DB"))
     today = dt.datetime.now(KST).date()
     if any(row["최종확인일"] > today for row in (*history.values(), *company_history.values())):
         raise ValueError("직전 자료에 오늘보다 늦은 최종확인일이 있습니다")
@@ -587,6 +748,8 @@ def refresh_workbook(args):
         temporary.replace(args.output)
     finally:
         temporary.unlink(missing_ok=True)
+    if spreadsheet is not None:
+        publish_google(spreadsheet, baseline_sheets, brands, companies)
     counts = Counter(row["수집 상태"] for row in brands)
     print(f"브랜드 {len(brands):,}개 / 본사 {len(companies):,}개 / {dict(counts)}")
     print(args.output.resolve())
@@ -602,18 +765,22 @@ def main():
     mode.add_argument("--check-query", type=Path, metavar="FILE", help="브라우저에서 확인한 franchiseSearch 쿼리와 비교")
     ap.add_argument("--baseline", type=Path, help="최초수집일 기준인 본사DB 엑셀")
     ap.add_argument("--previous", type=Path, help="처음 갱신할 때 참고할 직전 엑셀")
-    ap.add_argument("--output", type=Path, help="갱신 엑셀 저장 경로")
+    ap.add_argument("--output", type=Path, help="갱신 미리보기 엑셀 저장 경로")
+    ap.add_argument("--sheet-url", help="반영할 구글 스프레드시트 주소")
+    ap.add_argument("--apply", action="store_true", help="검증한 갱신 결과를 구글시트에 반영")
     args = ap.parse_args()
     if args.refresh_xlsx:
         if not args.baseline or args.limit is not None:
             ap.error("--refresh-xlsx에는 --baseline이 필요하고 --limit은 사용할 수 없습니다.")
+        if bool(args.sheet_url) != args.apply:
+            ap.error("구글시트 반영에는 --sheet-url과 --apply가 함께 필요합니다.")
         if args.delay < 0:
             ap.error("--delay는 0 이상이어야 합니다.")
         args.output = args.output or Path(config.OUTPUT_DIR) / "마이프차_전체갱신.xlsx"
         refresh_workbook(args)
         return
-    if args.baseline or args.previous or args.output:
-        ap.error("--baseline, --previous, --output은 --refresh-xlsx에서만 사용합니다.")
+    if args.baseline or args.previous or args.output or args.sheet_url or args.apply:
+        ap.error("엑셀·구글시트 갱신 옵션은 --refresh-xlsx에서만 사용합니다.")
     if args.check_query:
         compare_search_query(args.check_query)
         return
