@@ -6,6 +6,7 @@
     python collect_myfranchise.py --refresh-xlsx --baseline 본사DB.xlsx  # 로컬 미리보기
     python collect_myfranchise.py --refresh-xlsx --baseline 본사DB.xlsx --sheet-url URL --apply
         # 구글의 new 0-1. 마이프차 영업시트·본사DB 두 탭을 갱신
+    python collect_myfranchise.py --publish-xlsx 검증본.xlsx --sheet-url URL --apply  # 재수집 없이 반영
     python collect_myfranchise.py --check-query browser.graphql  # 브라우저 조회 쿼리 비교
 
 - 사이트의 브랜드 탐색 화면이 브라우저에서 보내는 공개 검색 요청(franchiseSearch)과 같은 조건으로 받는다.
@@ -259,13 +260,18 @@ def collect(limit=None, delay=1.0, *, raw=False):
 KST = dt.timezone(dt.timedelta(hours=9))
 BRAND_FIELDS = [
     "브랜드ID", "브랜드명", "본사ID", "본사명", "업종", "원천세부업종", "탐색 상태",
-    "표시매장수(개)", "창업비용구간", "사이트등록번호", "정보공개서갱신일",
+    "표시매장수(개)", "창업비용구간", "사이트등록번호", "공정위 연결키", "정보공개서갱신일",
     "가맹사업시작일(사이트값)", "출처URL", "상세조회상태", "본사명연결방법",
     "가맹점수(개)", "직영점수(개)", "창업비용 합계(원)", "업종 분류 원본", "창업비용 원본",
 ]
-HISTORY_FIELDS = ["최초수집일", "최종확인일", "수집 상태"]
+HISTORY_FIELDS = ["최초수집일", "최종확인일", "수집 상태", "변경된 칸"]
 DATE_FIELDS = {"정보공개서갱신일", "가맹사업시작일(사이트값)", *HISTORY_FIELDS[:2], "수집일"}
-META_FIELDS = {"상세조회상태", "본사명연결방법", "업종", "창업비용구간", "출처URL", "창업비용 원본"}
+COMPARE_FIELDS = (
+    "브랜드명", "본사ID", "본사명", "탐색 상태", "표시매장수(개)", "가맹점수(개)", "직영점수(개)",
+    "창업비용 합계(원)", "사이트등록번호", "정보공개서갱신일", "가맹사업시작일(사이트값)", "원천세부업종",
+)
+COUNT_FIELDS = {"표시매장수(개)", "가맹점수(개)", "직영점수(개)", "창업비용 합계(원)"}
+PRESENT_STATES = {"신규", "변경", "변경 없음"}
 HQ_FIELDS = [
     "본사ID", "본사명", "현재탐색브랜드수(개)", "중단종료브랜드수(개)", "전체연결브랜드수(개)",
     "현재탐색업종", "현재탐색브랜드목록", "전체연결브랜드목록", "현재브랜드표시매장수합계(개)",
@@ -319,6 +325,11 @@ def history_rows(rows, title, id_field):
         if "탐색 상태" in row:
             state = row["탐색 상태"]
             row["탐색 상태"] = STATE_ALIASES.get(state, state)
+        if id_field == "브랜드ID" and not row.get("탐색 상태"):
+            stopped, terminated = (row.get(f) for f in ("가맹중단표시", "가맹종료표시"))
+            legacy = {"예": True, "아니오": False}
+            if stopped in legacy and terminated in legacy:
+                row["탐색 상태"] = search_state(legacy[stopped], legacy[terminated])
         result[key] = row
     return result
 
@@ -416,7 +427,8 @@ def brand_records(records, details, history):
         yield {
             "브랜드ID": key, "브랜드명": display["브랜드"], "본사ID": hq, "본사명": hq_name,
             "업종": display["업종(마이프차)"],
-            "원천세부업종": row.get("businessItemsString"),
+            "원천세부업종": next((item["name"] for item in items if item.get("name")),
+                               row.get("businessItemsString")),
             "탐색 상태": search_state(row.get("stopped"), row.get("terminated")),
             "표시매장수(개)": display["표시매장수(마이프차)"],
             "창업비용구간": cost_band(cost, detailed=True), "사이트등록번호": reg,
@@ -444,26 +456,55 @@ def comparable(value):
     return None if value == "" else value
 
 
+def comparison_value(field, value):
+    if isinstance(value, str):
+        value = value.strip()
+    if field == "원천세부업종" and isinstance(value, str) and value.upper() == "N/A":
+        return "기타"
+    if value in (None, "", "-", "미확인", "정보 미확인", "N/A"):
+        return None
+    if field in COUNT_FIELDS and isinstance(value, str):
+        number = value.replace(",", "")
+        if re.fullmatch(r"[+-]?\d+(?:\.0+)?", number):
+            return int(number.partition(".")[0])
+    if field in DATE_FIELDS:
+        return as_date(value)
+    if field in ("본사ID", "사이트등록번호"):
+        return str(value)
+    return value
+
+
+def changed_fields(old, record):
+    changes = []
+    for field in COMPARE_FIELDS:
+        before = comparison_value(field, old.get(field))
+        after = comparison_value(field, record.get(field))
+        if before is not None and after is not None and before != after:
+            changes.append(f"{field}: {before} → {after}")
+    return "\n".join(changes)
+
+
 def reconcile(current, history, today):
+    seen = set()
     for record in current:
         key = record["브랜드ID"]
-        old = history.get(key)
-        if old is None:
-            state = "신규"
+        seen.add(key)
+        old = history.get(key, {})
+        first_seen = old.get("최초수집일") or today
+        same_day = old.get("최종확인일") == today and old.get("수집 상태") in PRESENT_STATES
+        if first_seen == today:
+            state, changes = "신규", None
+        elif same_day:
+            state, changes = old["수집 상태"], old.get("변경된 칸")
         else:
-            compared = (old.keys() | record.keys()) - META_FIELDS - set(HISTORY_FIELDS) - {"수집일"}
-            # A previously absent brand has a changed presence, even if all its values match.
-            changed = old.get("수집 상태") == ABSENT or any(
-                comparable(old.get(field)) != comparable(record.get(field)) for field in compared
-                if field in old and field in record or field not in BRAND_FIELDS
-            )
-            state = "변경" if changed else "변경 없음"
-        yield {**record, "최초수집일": old["최초수집일"] if old else today,
-               "최종확인일": today, "수집 상태": state}
-    seen = {row["브랜드ID"] for row in current}
+            changes = changed_fields(old, record)
+            state = "변경" if changes else "변경 없음"
+        yield {**record, "공정위 연결키": ftc_key(record.get("사이트등록번호")),
+               "최초수집일": first_seen, "최종확인일": today, "수집 상태": state, "변경된 칸": changes}
     for key, old in history.items():
         if key not in seen:
-            yield {**old, "수집 상태": ABSENT}
+            yield {**old, "공정위 연결키": ftc_key(old.get("사이트등록번호")),
+                   "수집 상태": ABSENT, "변경된 칸": None}
 
 
 def company_records(brands, history, today):
@@ -678,27 +719,81 @@ def write_workbook(path, brands, companies):
 def verify_workbook(path, brands, companies):
     from openpyxl import load_workbook
 
-    workbook = load_workbook(path, read_only=True, data_only=True)
+    with path.open("rb") as file:
+        workbook = load_workbook(file, read_only=True, data_only=True)
+        try:
+            for title, expected in (("브랜드DB", brands), ("본사DB", companies)):
+                rows = iter(workbook[title].values)
+                fields = list(next(rows))
+                seen = set()
+                for values, original in zip(rows, expected, strict=True):
+                    actual = dict(zip(fields, values))
+                    if not values[0] or values[0] in seen:
+                        raise ValueError(f"{title}: 고유 ID 검증 실패")
+                    seen.add(values[0])
+                    for key in set(fields) & DATE_FIELDS:
+                        actual[key] = as_date(actual[key])
+                    for key in fields:
+                        value = original.get(key)
+                        if key in DATE_FIELDS:
+                            value = as_date(value)
+                        if isinstance(value, (dict, list)):
+                            value = json.dumps(value, ensure_ascii=False, sort_keys=True)
+                        if comparable(actual.get(key)) != comparable(value):
+                            raise ValueError(f"{title}: 저장값 검증 실패 ({key})")
+        finally:
+            workbook.close()
+
+
+def open_refresh_sheet(url):
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    if not Path(os.environ.get("GOOGLE_SA_JSON") or ".").is_file():
+        raise SystemExit("GOOGLE_SA_JSON에 편집 권한이 있는 서비스 계정 키 파일 경로가 필요합니다.")
+    from sync_sheet import open_gsheet
+
+    spreadsheet, _ = open_gsheet(url)
+    return spreadsheet
+
+
+def publish_workbook(path, url):
+    from openpyxl import load_workbook
+
+    book = load_workbook(path, read_only=True, data_only=True)
     try:
-        for title, expected in (("브랜드DB", brands), ("본사DB", companies)):
-            rows = iter(workbook[title].values)
-            fields = list(next(rows))
-            seen = set()
-            for values, original in zip(rows, expected, strict=True):
-                actual = dict(zip(fields, values))
-                if not values[0] or values[0] in seen:
-                    raise ValueError(f"{title}: 고유 ID 검증 실패")
-                seen.add(values[0])
-                for key in set(fields) & DATE_FIELDS:
-                    actual[key] = as_date(actual[key])
-                for key in fields:
-                    value = original.get(key)
-                    if isinstance(value, (dict, list)):
-                        value = json.dumps(value, ensure_ascii=False, sort_keys=True)
-                    if comparable(actual.get(key)) != comparable(value):
-                        raise ValueError(f"{title}: 저장값 검증 실패 ({key})")
+        for title, required in (("브랜드DB", BRAND_FIELDS + HISTORY_FIELDS), ("본사DB", HQ_FIELDS)):
+            headers = next(iter(book[title].values), ())
+            if not set(required) <= set(headers):
+                raise ValueError(f"{title}: 현재 수집 코드로 검증한 미리보기 엑셀이 필요합니다")
     finally:
-        workbook.close()
+        book.close()
+
+    brands = list(read_history_sheets(path, ["브랜드DB"], "브랜드ID").values())
+    companies = list(read_history_sheets(path, ["본사DB"], "본사ID").values())
+    for title, rows in (("브랜드DB", brands), ("본사DB", companies)):
+        if not rows or any(
+            not isinstance(r.get("최초수집일"), dt.date)
+            or not isinstance(r.get("최종확인일"), dt.date)
+            or not r["최초수집일"] <= r["최종확인일"]
+            for r in rows
+        ):
+            raise ValueError(f"{title}: 반영할 행과 수집 날짜를 확인하세요")
+    if not any(r.get("수집 상태") in PRESENT_STATES for r in brands) or any(
+        r.get("수집 상태") not in PRESENT_STATES | {ABSENT} for r in brands
+    ):
+        raise ValueError("브랜드DB: 검증한 수집 상태가 필요합니다")
+
+    spreadsheet = open_refresh_sheet(url)
+    before = google_snapshot(spreadsheet)
+    for (tab, title, id_field), rows in zip(GOOGLE_TABS, (brands, companies), strict=True):
+        if title in before:
+            old = history_rows(before[title][1], title, id_field)
+            newest = max(r["최종확인일"] for r in rows)
+            if any(isinstance(r.get("최종확인일"), dt.date) and r["최종확인일"] > newest
+                   for r in old.values()):
+                raise ValueError(f"{tab}: 구글시트에 미리보기보다 최근 확인값이 있습니다")
+    publish_google(spreadsheet, before, brands, companies)
 
 
 def refresh_workbook(args):
@@ -709,13 +804,7 @@ def refresh_workbook(args):
 
     spreadsheet, baseline_sheets = None, {}
     if args.apply:
-        from dotenv import load_dotenv
-
-        load_dotenv()
-        if not Path(os.environ.get("GOOGLE_SA_JSON") or ".").is_file():
-            raise SystemExit("GOOGLE_SA_JSON에 편집 권한이 있는 서비스 계정 키 파일 경로가 필요합니다.")
-        from sync_sheet import open_gsheet
-        spreadsheet, _ = open_gsheet(args.sheet_url)
+        spreadsheet = open_refresh_sheet(args.sheet_url)
         baseline_sheets = google_snapshot(spreadsheet)
         if args.previous and baseline_sheets:
             raise SystemExit("구글 대상 탭이 이미 있습니다. 이전 이력은 구글시트에서 읽으므로 --previous를 빼세요.")
@@ -761,6 +850,7 @@ def main():
     ap.add_argument("--delay", type=float, default=1.0, help="요청 사이 쉬는 시간(초)")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--refresh-xlsx", action="store_true", help="전체 검색 후 브랜드·본사 이력 엑셀 갱신")
+    mode.add_argument("--publish-xlsx", type=Path, metavar="FILE", help="검증한 엑셀을 재수집 없이 구글시트에 반영")
     mode.add_argument("--raw", action="store_true", help="중단·종료 포함 공개 검색 응답을 동적 헤더 CSV로 저장")
     mode.add_argument("--check-query", type=Path, metavar="FILE", help="브라우저에서 확인한 franchiseSearch 쿼리와 비교")
     ap.add_argument("--baseline", type=Path, help="최초수집일 기준인 본사DB 엑셀")
@@ -769,6 +859,11 @@ def main():
     ap.add_argument("--sheet-url", help="반영할 구글 스프레드시트 주소")
     ap.add_argument("--apply", action="store_true", help="검증한 갱신 결과를 구글시트에 반영")
     args = ap.parse_args()
+    if args.publish_xlsx:
+        if not args.apply or not args.sheet_url or args.baseline or args.previous or args.output or args.limit is not None:
+            ap.error("--publish-xlsx에는 --sheet-url과 --apply가 필요합니다. 수집 관련 옵션은 제외하세요.")
+        publish_workbook(args.publish_xlsx, args.sheet_url)
+        return
     if args.refresh_xlsx:
         if not args.baseline or args.limit is not None:
             ap.error("--refresh-xlsx에는 --baseline이 필요하고 --limit은 사용할 수 없습니다.")
@@ -780,7 +875,7 @@ def main():
         refresh_workbook(args)
         return
     if args.baseline or args.previous or args.output or args.sheet_url or args.apply:
-        ap.error("엑셀·구글시트 갱신 옵션은 --refresh-xlsx에서만 사용합니다.")
+        ap.error("엑셀·구글시트 갱신 옵션에는 --refresh-xlsx 또는 --publish-xlsx가 필요합니다.")
     if args.check_query:
         compare_search_query(args.check_query)
         return
