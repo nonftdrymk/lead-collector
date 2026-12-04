@@ -1,13 +1,15 @@
 """
 공정위 API 3개를 칼럼 하나도 빼지 않고 받아 브랜드 1개당 1줄로 붙인다 → output/ftc.csv
 
-  python build_ftc.py 2026 2025   # 2025를 바탕으로 2026 값을 덮어씀 (12/4 결정)
+  python build_ftc.py 2026 2025 --fill 2024   # 2025 바탕에 2026 덮어쓰기 + 매장 수 빈칸만 2024로 채움 (12/4 결정)
+  python build_ftc.py 2026 2025   # 2025를 바탕으로 2026 값을 덮어씀
   python build_ftc.py 2025        # 한 해만
   python build_ftc.py auto        # collect.py --year auto 와 같은 방식 (가장 최근 해 자동 선택)
   python build_ftc.py             # 기준년도 = config.BASE_YEAR
 
   여러 해를 주면 앞에 쓴 해가 우선(덮어씀). 새 해 값이 빈칸이면 이전 해 값 유지, 이전 해에만 있는 브랜드도 유지
   → 덮어쓴 줄의 '가맹사업기준년도'는 새 해로 바뀐다
+  --fill 뒤의 해는 브랜드를 추가하지 않고, 매장 수가 빈 줄만 채운다 (회계년도도 그 값의 해로)
 
 붙이는 기준
   - 브랜드 목록 + 가맹본부 일반정보: 사업자등록번호(brno)
@@ -42,14 +44,22 @@ COUNT_COLS = ["frcsCnt", "dmsCnt", "allFrcsDmsCnt"]
 
 
 def get_years():
+    """'2026 2025 --fill 2024' → ([2026, 2025], [2024])"""
     args = sys.argv[1:] or [str(config.BASE_YEAR)]
-    return [sources.latest_year(print) if a.lower() == "auto" else int(a) for a in args]
+    fill = []
+    if "--fill" in args:
+        i = args.index("--fill")
+        args, fill = args[:i], [int(a) for a in args[i + 1:]]
+    years = [sources.latest_year(print) if a.lower() == "auto" else int(a) for a in args]
+    return years, fill
 
 
 def fetch(api, year):
     # dtype=object: 빈칸이 섞인 숫자 칸이 35 → 35.0 으로 바뀌지 않게
     rows = sources.data_go_kr_get(api["url"], {api["year_param"]: year})
-    return pd.DataFrame(rows, dtype=object).astype("string")
+    df = pd.DataFrame(rows, dtype=object).astype("string")
+    # API가 값 대신 빈 글자("")를 주는 칸이 있음 → 빈칸(NA)으로 통일해야 이전 해 값으로 채워진다
+    return df.mask(df.apply(lambda s: s.str.strip() == "").fillna(False))
 
 
 def one_row_per_brand(store):
@@ -178,13 +188,38 @@ def build_year(year):
                           on=["brandMnno"])
     miss = pair["allFrcsDmsCnt"].isna()
     pair.loc[miss] = only.loc[miss, pair.columns].values
-    return pair
+    return pair, store
+
+
+def fill_store_counts(ftc, stores):
+    """매장 수가 빈 줄만 다른 해 매장 수로 채운다 (줄은 늘지 않음).
+    stores = [(해, 그 해 매장 표)] 쓰는 순서대로. 같은 브랜드·같은 본부 우선, 없으면 같은 브랜드.
+    채울 때 회계년도도 그 값의 해로 같이 바꾼다."""
+    cols = COUNT_COLS + ["acntgYr"]
+    keys = ["brandMnno", "jnghdqrtrsMnno"]
+    done = {}
+    for year, st in stores:
+        st = st.dropna(subset=["allFrcsDmsCnt"])
+        for on in (keys, ["brandMnno"]):
+            miss = ftc["allFrcsDmsCnt"].isna()
+            if not miss.any():
+                return ftc, done
+            src = st.drop_duplicates(on).set_index(on)[cols]
+            idx = pd.MultiIndex.from_frame(ftc.loc[miss, on]) if len(on) > 1 else ftc.loc[miss, on[0]]
+            got = src.reindex(idx)
+            hit = got["allFrcsDmsCnt"].notna().values
+            rows = ftc.index[miss][hit]
+            ftc.loc[rows, cols] = got[hit].values
+            done[year] = done.get(year, 0) + len(rows)
+    return ftc, done
 
 
 def main():
     load_dotenv()
-    years = get_years()
-    print(f"기준년도 {' → '.join(map(str, years))} (앞이 우선)")
+    years, fill_years = get_years()
+    print(f"기준년도 {' → '.join(map(str, years))} (앞이 우선)"
+          + (f" / 매장 수 빈칸만 채울 해: {fill_years}" if fill_years else ""))
+    stores = {}
 
     # 뒤에 쓴 해(예: 2025)를 바탕으로 깔고, 앞에 쓴 해(예: 2026)에 있는 브랜드는 그 해 값으로 덮어쓴다
     #  - 덮어쓴 줄에서 새 해 값이 빈칸인 칸은 바탕 해의 같은 브랜드·같은 본부 값을 그대로 둔다
@@ -192,7 +227,7 @@ def main():
     keys = ["brandMnno", "jnghdqrtrsMnno"]
     ftc = None
     for year in reversed(years):
-        new = build_year(year)
+        new, stores[year] = build_year(year)
         if ftc is None:
             ftc = new
             continue
@@ -200,11 +235,22 @@ def main():
         keep_old = old[~old["brandMnno"].isin(new["brandMnno"])]          # 새 해에 없는 브랜드는 그대로
         base = old.drop_duplicates(keys).set_index(keys)
         new = new.set_index(keys)
-        filled = new.combine_first(base.reindex(new.index))[new.columns.union(base.columns, sort=False)]
+        if "acntgYr" in new:   # 매장 수가 빈 줄은 회계년도도 비워서, 이전 해 매장 수와 그 해 회계년도가 같이 채워지게
+            new.loc[new["allFrcsDmsCnt"].isna(), "acntgYr"] = pd.NA
+        filled =new.combine_first(base.reindex(new.index))[new.columns.union(base.columns, sort=False)]
         n_fill = int((new.isna() & filled[new.columns].notna()).sum().sum())
         ftc = pd.concat([keep_old, filled.reset_index()], ignore_index=True)
         print(f"  → {year}년으로 덮어쓴 브랜드 {new.index.get_level_values(0).nunique():,}개"
               f" (빈칸이라 이전 해 값 유지한 칸 {n_fill:,}개) / 이전 해 그대로 {keep_old['brandMnno'].nunique():,}개")
+
+    # 매장 수 빈칸 채우기: 앞에 쓴 해부터, 그다음 --fill 해 (줄은 늘지 않음)
+    for y in fill_years:
+        print(f"\n[{y}] 매장 수만 받는 중 (빈칸 채우기용)…", flush=True)
+        stores[y] = one_row_per_brand(fetch(config.STORE_COUNT_API, y))
+    before = int(ftc["allFrcsDmsCnt"].isna().sum())
+    ftc, done = fill_store_counts(ftc, [(y, stores[y]) for y in years + fill_years])
+    ftc.loc[ftc["allFrcsDmsCnt"].isna(), "acntgYr"] = pd.NA   # 매장 수가 끝내 비면 회계년도도 비움
+    print(f"  매장 수 빈칸 {before:,}줄 → 다른 해 값으로 채움 {done} → 남은 빈칸 {int(ftc['allFrcsDmsCnt'].isna().sum()):,}줄")
 
     unknown = [c for c in ftc.columns if c not in KOREAN]
     print("\n4) 본부 2곳 브랜드 정리 (국세청 사업자 상태조회)…", flush=True)
