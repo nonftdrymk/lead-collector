@@ -3,6 +3,7 @@
     python collect_myfranchise.py          # 전체 수집 → output/myfranchise_YYYYmmdd_HHMM.csv (+ myfranchise_latest.csv)
     python collect_myfranchise.py --limit 1 # 업종 1개만 (시험용)
     python collect_myfranchise.py --raw     # 중단·종료 포함 검색 응답 → output/myfranchise.csv
+    python collect_myfranchise.py --refresh-xlsx --baseline 본사DB.xlsx  # 브랜드·본사 이력 엑셀
     python collect_myfranchise.py --check-query browser.graphql  # 브라우저 조회 쿼리 비교
 
 - 사이트의 브랜드 탐색 화면이 브라우저에서 보내는 공개 검색 요청(franchiseSearch)과 같은 조건으로 받는다.
@@ -12,6 +13,7 @@
 """
 import argparse
 import csv
+from collections import Counter, defaultdict
 import difflib
 import json
 import datetime as dt
@@ -95,9 +97,17 @@ def kst_date(iso):
     return t.date().isoformat()
 
 
-def cost_band(won):
+def cost_band(won, *, detailed=False):
     if not won:
-        return "미확인"
+        return "정보 미확인" if detailed else "미확인"
+    if detailed:
+        for limit, label in (
+            (50, "5천만원 이하"), (100, "5천만원~1억원"), (150, "1억~1억5천만원"),
+            (200, "1억5천만~2억원"), (250, "2억~2억5천만원"), (300, "2억5천만~3억원"),
+        ):
+            if won <= limit * 1_000_000:
+                return label
+        return "3억원 이상"
     man = won / 10000
     if man <= 5000:
         return "5천만원 이하"
@@ -244,14 +254,366 @@ def collect(limit=None, delay=1.0, *, raw=False):
     return df, check
 
 
+KST = dt.timezone(dt.timedelta(hours=9))
+BRAND_FIELDS = [
+    "브랜드ID", "브랜드명", "본사ID", "본사명", "업종", "원천세부업종", "탐색 상태",
+    "표시매장수(개)", "창업비용구간", "사이트등록번호", "정보공개서갱신일",
+    "가맹사업시작일(사이트값)", "출처URL", "상세조회상태", "본사명연결방법",
+    "가맹점수(개)", "직영점수(개)", "창업비용 합계(원)", "업종 분류 원본", "창업비용 원본",
+]
+HISTORY_FIELDS = ["최초수집일", "최종확인일", "수집 상태"]
+DATE_FIELDS = {"정보공개서갱신일", "가맹사업시작일(사이트값)", *HISTORY_FIELDS[:2], "수집일"}
+META_FIELDS = {"상세조회상태", "본사명연결방법", "업종", "창업비용구간", "출처URL", "창업비용 원본"}
+HQ_FIELDS = [
+    "본사ID", "본사명", "현재탐색브랜드수(개)", "중단종료브랜드수(개)", "전체연결브랜드수(개)",
+    "현재탐색업종", "현재탐색브랜드목록", "전체연결브랜드목록", "현재브랜드표시매장수합계(개)",
+    "매장수미확인브랜드수(개)", "탐색분류", "대표자", "본사전화", "이메일", "본사주소", "홈페이지",
+    "연락처확인상태", "대표출처URL", "최초수집일", "최종확인일", "비고", "이번 수집에 없는 브랜드수(개)",
+]
+ALIASES = {"탐색상태": "탐색 상태"}
+STATE_ALIASES = {"가맹 중단": "중단", "가맹 종료": "종료", "가맹 중단·종료": "중단·종료"}
+ACTIVE = "중단·종료 미표시"
+ABSENT = "이번 수집에 없음"
+COMPANY_QUERY = """query brandCompany($filter: FilterFindManyFranchiseInput, $limit: Int) {
+  result: franchiseMany(filter: $filter, limit: $limit) {
+    id currentCompany { id name }
+  }
+}"""
+RAW_FIELDS = {
+    "id", "name", "currentCompany", "businessItemsString", "_businessItems", "stopped",
+    "terminated", "franchiseeCount", "directStoresCount", "initialCost", "initialCost.total",
+    "registrationNumber", "ftcDocumentUpdatedAt", "startAt",
+}
+
+
+def as_date(value):
+    if isinstance(value, dt.datetime):
+        return value.date()
+    if isinstance(value, str) and value:
+        try:
+            return dt.date.fromisoformat(value)
+        except ValueError:
+            return value
+    return value or None
+
+
+def read_history_sheets(path, titles, id_field):
+    from openpyxl import load_workbook
+
+    book = load_workbook(path, read_only=True, data_only=True)
+    result = {}
+    try:
+        for title in titles:
+            rows = iter(book[title].values)
+            fields = [ALIASES.get(f, f) for f in next(rows)]
+            if len(fields) != len(set(fields)) or id_field not in fields:
+                raise ValueError(f"{title}: 유효한 브랜드 헤더가 필요합니다")
+            for values in rows:
+                row = dict(zip(fields, values))
+                key = row.get(id_field)
+                if not key:
+                    if any(value not in ("", None) for value in values):
+                        raise ValueError(f"{title}: {id_field}가 빈 데이터 행이 있습니다")
+                    continue
+                if key in result:
+                    raise ValueError(f"{title}: {id_field}가 중복됩니다")
+                for field in DATE_FIELDS:
+                    if field in row:
+                        row[field] = as_date(row[field])
+                if "탐색 상태" in row:
+                    state = row["탐색 상태"]
+                    row["탐색 상태"] = STATE_ALIASES.get(state, state)
+                result[key] = row
+    finally:
+        book.close()
+    return result
+
+
+def load_history(baseline, previous, baseline_tabs, previous_tab, id_field):
+    initial = read_history_sheets(baseline, baseline_tabs, id_field)
+    history = {
+        key: {**row, "최초수집일": row["수집일"], "최종확인일": row["수집일"]}
+        for key, row in initial.items()
+    }
+    if previous:
+        for key, row in read_history_sheets(previous, [previous_tab], id_field).items():
+            first = history.get(key, {}).get("최초수집일")
+            row.update({
+                "최초수집일": first or row.get("최초수집일") or row.get("수집일"),
+                "최종확인일": row.get("최종확인일") or row.get("수집일"),
+            })
+            history[key] = row
+    if any(not all(isinstance(row.get(field), dt.date) for field in HISTORY_FIELDS[:2])
+           for row in history.values()):
+        raise ValueError("기존 자료의 최초수집일 또는 최종확인일을 확인할 수 없습니다")
+    return history
+
+
+def fetch_companies(records, delay):
+    details = {}
+    with requests.Session() as session:
+        session.headers.update(HEADERS)
+        for start in range(0, len(records), 250):
+            keys = {row["id"] for row in records[start:start + 250]}
+            result = gql(session, COMPANY_QUERY, {
+                "filter": {"_operators": {"_id": {"in": sorted(keys)}}}, "limit": len(keys),
+            })
+            batch = {row["id"]: row for row in result}
+            if len(batch) != len(result) or not batch.keys() <= keys:
+                raise ValueError("본사명 상세 조회 응답에 중복되거나 예상 외 브랜드ID가 있습니다")
+            details.update(batch)
+            time.sleep(delay)
+            if start % 2500 == 0:
+                print(f"본사명 상세 조회 {min(start + 250, len(records)):,}/{len(records):,}", flush=True)
+    return details
+
+
+def search_state(stopped, terminated):
+    return {
+        (False, False): ACTIVE, (True, False): "중단",
+        (False, True): "종료", (True, True): "중단·종료",
+    }.get((stopped, terminated), "미확인") if type(stopped) is bool and type(terminated) is bool else "미확인"
+
+
+def brand_records(records, details, history):
+    names = defaultdict(Counter)
+    for row in records:
+        company = (details.get(row["id"], {}).get("currentCompany") or {})
+        if company.get("id") == row.get("currentCompany") and company.get("name"):
+            names[company["id"]][company["name"]] += 1
+    for row in records:
+        key = row["id"]
+        hq, reg = row.get("currentCompany"), row.get("registrationNumber")
+        company = details.get(key, {}).get("currentCompany") or {}
+        direct_name = company.get("name") if company.get("id") == hq else None
+        known_names = names.get(hq)
+        old = history.get(key, {})
+        if direct_name:
+            hq_name, method = direct_name, "공개 상세 본사명"
+        elif known_names:
+            hq_name, method = known_names.most_common(1)[0][0], "같은 본사ID의 다른 브랜드"
+        elif hq and old.get("본사ID") == hq and old.get("본사명"):
+            hq_name, method = old["본사명"], "직전 확인값"
+        else:
+            hq_name, method = None, "미확인"
+
+        items = row.get("_businessItems") or []
+        display = row_of(row, None)
+        fr, direct = row.get("franchiseeCount"), row.get("directStoresCount")
+        cost = (row.get("initialCost") or {}).get("total") or None
+        yield {
+            "브랜드ID": key, "브랜드명": display["브랜드"], "본사ID": hq, "본사명": hq_name,
+            "업종": display["업종(마이프차)"],
+            "원천세부업종": row.get("businessItemsString"),
+            "탐색 상태": search_state(row.get("stopped"), row.get("terminated")),
+            "표시매장수(개)": display["표시매장수(마이프차)"],
+            "창업비용구간": cost_band(cost, detailed=True), "사이트등록번호": reg,
+            "정보공개서갱신일": as_date(display["정보공개서 갱신일"]),
+            "가맹사업시작일(사이트값)": as_date(display["가맹사업 시작일"]),
+            "출처URL": display["마이프차 URL"],
+            "상세조회상태": "조회 응답 있음" if key in details else "조회 응답 없음",
+            "본사명연결방법": method, "가맹점수(개)": fr, "직영점수(개)": direct,
+            "창업비용 합계(원)": cost,
+            "업종 분류 원본": json.dumps(items, ensure_ascii=False, sort_keys=True),
+            "창업비용 원본": json.dumps(row["initialCost"], ensure_ascii=False, sort_keys=True)
+            if row.get("initialCost") == {} else None,
+            **{f: v for f, v in flatten_fields(row) if f not in RAW_FIELDS},
+        }
+
+
+def comparable(value):
+    if isinstance(value, str):
+        value = value.strip()
+        if value.startswith(("[", "{")):
+            try:
+                return json.dumps(json.loads(value), ensure_ascii=False, sort_keys=True)
+            except ValueError:
+                pass
+    return None if value == "" else value
+
+
+def reconcile(current, history, today):
+    for record in current:
+        key = record["브랜드ID"]
+        old = history.get(key)
+        if old is None:
+            state = "신규"
+        else:
+            compared = (old.keys() | record.keys()) - META_FIELDS - set(HISTORY_FIELDS) - {"수집일"}
+            # A previously absent brand has a changed presence, even if all its values match.
+            changed = old.get("수집 상태") == ABSENT or any(
+                comparable(old.get(field)) != comparable(record.get(field)) for field in compared
+                if field in old and field in record or field not in BRAND_FIELDS
+            )
+            state = "변경" if changed else "변경 없음"
+        yield {**record, "최초수집일": old["최초수집일"] if old else today,
+               "최종확인일": today, "수집 상태": state}
+    seen = {row["브랜드ID"] for row in current}
+    for key, old in history.items():
+        if key not in seen:
+            yield {**old, "수집 상태": ABSENT}
+
+
+def company_records(brands, history, today):
+    groups = defaultdict(list)
+    for row in brands:
+        if row.get("본사ID"):
+            groups[row["본사ID"]].append(row)
+
+    def joined(rows, key):
+        return ", ".join(dict.fromkeys(r[key] for r in rows if r.get(key)))
+
+    for key in dict.fromkeys((*groups, *history)):
+        all_brands = groups.get(key, [])
+        old = history.get(key, {})
+        found = [r for r in all_brands if r["수집 상태"] != ABSENT]
+        active = [r for r in found if r["탐색 상태"] == ACTIVE]
+        closed = sum(r["탐색 상태"] in ("중단", "종료", "중단·종료") for r in found)
+        names = Counter(r["본사명"] for r in (found or all_brands) if r.get("본사명"))
+        url = next((r.get("출처URL") for r in active + found + all_brands if r.get("출처URL")), old.get("대표출처URL"))
+        yield dict(zip(HQ_FIELDS, [
+            key, names.most_common(1)[0][0] if names else old.get("본사명"), len(active), closed, len(found),
+            joined(active, "업종"), joined(active, "브랜드명"), joined(found, "브랜드명"),
+            sum(r["표시매장수(개)"] for r in active if r.get("표시매장수(개)") is not None),
+            sum(r.get("표시매장수(개)") is None for r in active),
+            "현재 탐색 포함" if active else "중단·종료 이력" if closed else "미확인" if found else ABSENT,
+            None, None, None, None, None, "공개 본사 연락처 미확보", url,
+            old.get("최초수집일") or min((r["최초수집일"] for r in all_brands), default=today),
+            today if found else old.get("최종확인일") or max(r["최종확인일"] for r in all_brands),
+            "본사명 복수 표기" if len(names) > 1 else None, len(all_brands) - len(found),
+        ]))
+
+
+def write_workbook(path, brands, companies):
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    extra = sorted(set().union(*(set(row) for row in brands)) - set(BRAND_FIELDS) -
+                   set(HISTORY_FIELDS) - {"수집일", "가맹중단표시", "가맹종료표시"})
+    brand_fields = BRAND_FIELDS + HISTORY_FIELDS + extra
+    book = Workbook(write_only=True)
+    for name, fields, rows in (("브랜드DB", brand_fields, brands), ("본사DB", HQ_FIELDS, companies)):
+        sheet = book.create_sheet(name)
+        sheet.freeze_panes = "C2"
+        sheet.sheet_view.showGridLines = False
+        sheet.auto_filter.ref = f"A1:{get_column_letter(len(fields))}{len(rows) + 1}"
+        sheet.row_dimensions[1].height = 30
+        header = []
+        for i, field in enumerate(fields, 1):
+            sheet.column_dimensions[get_column_letter(i)].width = 33 if any(
+                term in field for term in ("목록", "URL", "원본", "브랜드명", "본사명")) else 20
+            cell = WriteOnlyCell(sheet, value=field)
+            cell.font = Font(name="맑은 고딕", color="FFFFFF", bold=True)
+            cell.fill = PatternFill("solid", fgColor="233B50")
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+            header.append(cell)
+        sheet.append(header)
+        for row in rows:
+            cells = []
+            for field in fields:
+                value = row.get(field)
+                if isinstance(value, (dict, list)):
+                    value = json.dumps(value, ensure_ascii=False, sort_keys=True)
+                if isinstance(value, str) and len(value.encode("utf-16-le")) // 2 > 32767:
+                    raise ValueError(f"{name}: {field} 값이 엑셀의 셀 길이 한도를 넘습니다")
+                if isinstance(value, str) and value:
+                    cell = WriteOnlyCell(sheet, value=value)
+                    cell.data_type = "s"
+                    cells.append(cell)
+                elif isinstance(value, dt.date):
+                    cell = WriteOnlyCell(sheet, value=value)
+                    cell.number_format = "yyyy-mm-dd"
+                    cells.append(cell)
+                else:
+                    cells.append(None if value == "" else value)
+            sheet.append(cells)
+    book.save(path)
+
+
+def verify_workbook(path, brands, companies):
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    try:
+        for title, expected in (("브랜드DB", brands), ("본사DB", companies)):
+            rows = iter(workbook[title].values)
+            fields = list(next(rows))
+            seen = set()
+            for values, original in zip(rows, expected, strict=True):
+                actual = dict(zip(fields, values))
+                if not values[0] or values[0] in seen:
+                    raise ValueError(f"{title}: 고유 ID 검증 실패")
+                seen.add(values[0])
+                for key in set(fields) & DATE_FIELDS:
+                    actual[key] = as_date(actual[key])
+                for key in fields:
+                    value = original.get(key)
+                    if isinstance(value, (dict, list)):
+                        value = json.dumps(value, ensure_ascii=False, sort_keys=True)
+                    if comparable(actual.get(key)) != comparable(value):
+                        raise ValueError(f"{title}: 저장값 검증 실패 ({key})")
+    finally:
+        workbook.close()
+
+
+def refresh_workbook(args):
+    if args.baseline.resolve() == args.output.resolve():
+        raise SystemExit("원본 본사DB와 출력 파일 경로는 달라야 합니다")
+    if args.previous and args.output.exists() and args.previous.resolve() != args.output.resolve():
+        raise SystemExit("출력 파일이 이미 있습니다. 그 파일을 직전 자료로 사용하려면 --previous를 빼세요")
+
+    previous = args.previous or (args.output if args.output.exists() else None)
+    history = load_history(args.baseline, previous,
+                           ["브랜드DB(현재탐색)", "가맹중단종료이력"], "브랜드DB", "브랜드ID")
+    company_history = load_history(args.baseline, previous, ["전체본사DB"], "본사DB", "본사ID")
+    today = dt.datetime.now(KST).date()
+    if any(row["최종확인일"] > today for row in (*history.values(), *company_history.values())):
+        raise ValueError("직전 자료에 오늘보다 늦은 최종확인일이 있습니다")
+    records, checks = collect(delay=args.delay, raw=True)
+    if not records or any(expected != received for _, expected, received in checks):
+        raise ValueError("전체 검색 결과와 수집 건수가 달라 기존 저장본을 보존했습니다")
+    details = fetch_companies(records, args.delay)
+    current = list(brand_records(records, details, history))
+    brands = list(reconcile(current, history, today))
+    companies = list(company_records(brands, company_history, today))
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=args.output.parent, suffix=".xlsx", delete=False) as file:
+        temporary = Path(file.name)
+    try:
+        write_workbook(temporary, brands, companies)
+        verify_workbook(temporary, brands, companies)
+        temporary.replace(args.output)
+    finally:
+        temporary.unlink(missing_ok=True)
+    counts = Counter(row["수집 상태"] for row in brands)
+    print(f"브랜드 {len(brands):,}개 / 본사 {len(companies):,}개 / {dict(counts)}")
+    print(args.output.resolve())
+
+
 def main():
     ap = argparse.ArgumentParser(description="마이프차 브랜드 탐색 수집")
     ap.add_argument("--limit", type=int, help="앞에서부터 업종 N개만 (시험용)")
     ap.add_argument("--delay", type=float, default=1.0, help="요청 사이 쉬는 시간(초)")
     mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--refresh-xlsx", action="store_true", help="전체 검색 후 브랜드·본사 이력 엑셀 갱신")
     mode.add_argument("--raw", action="store_true", help="중단·종료 포함 공개 검색 응답을 동적 헤더 CSV로 저장")
     mode.add_argument("--check-query", type=Path, metavar="FILE", help="브라우저에서 확인한 franchiseSearch 쿼리와 비교")
+    ap.add_argument("--baseline", type=Path, help="최초수집일 기준인 본사DB 엑셀")
+    ap.add_argument("--previous", type=Path, help="처음 갱신할 때 참고할 직전 엑셀")
+    ap.add_argument("--output", type=Path, help="갱신 엑셀 저장 경로")
     args = ap.parse_args()
+    if args.refresh_xlsx:
+        if not args.baseline or args.limit is not None:
+            ap.error("--refresh-xlsx에는 --baseline이 필요하고 --limit은 사용할 수 없습니다.")
+        if args.delay < 0:
+            ap.error("--delay는 0 이상이어야 합니다.")
+        args.output = args.output or Path(config.OUTPUT_DIR) / "마이프차_전체갱신.xlsx"
+        refresh_workbook(args)
+        return
+    if args.baseline or args.previous or args.output:
+        ap.error("--baseline, --previous, --output은 --refresh-xlsx에서만 사용합니다.")
     if args.check_query:
         compare_search_query(args.check_query)
         return
