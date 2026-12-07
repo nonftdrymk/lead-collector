@@ -22,7 +22,12 @@ def biz(value):
 
 
 def brand_key(value):
-    digits = re.sub(r"\D", "", str(value or ""))
+    value = str(value or "").strip()
+    # collect_myfranchise.ftc_key emits e.g. 2024-1496; this is already canonical.
+    match = re.fullmatch(r"(\d{4})-(\d+)", value)
+    if match:
+        return f"{match.group(1)}-{int(match.group(2))}"
+    digits = re.sub(r"\D", "", value)
     return f"{digits[:4]}-{int(digits[4:])}" if len(digits) in (8, 11) else ""
 
 
@@ -40,25 +45,37 @@ def first(row, names):
     return ""
 
 
-def record_key(row, unique, *, myfranchise=False):
-    brand_id = brand_key(first(row, ["브랜드관리번호", "공정위 연결키", "사이트등록번호", "brandMnno", "registrationNumber"]))
-    if brand_id:
-        return ("id", brand_id)
+def company_brand_key(row):
     business_no = biz(first(row, ["사업자번호", "사업자등록번호", "brno"]))
     brand_name = clean(first(row, ["브랜드명", "브랜드", "brandNm", "name"]))
-    if business_no and brand_name:
-        return ("fallback", business_no, brand_name)
-    if myfranchise:
-        internal_id = first(row, ["마이프차 브랜드ID", "브랜드ID", "id"])
-        if internal_id:
-            return ("myfranchise-id", internal_id)
-    return ("row", unique)
+    return ("fallback", business_no, brand_name) if business_no and brand_name else None
 
 
-def deduplicate(df, *, myfranchise=False):
+def ftc_row_key(row, unique):
+    brand_id = brand_key(first(row, ["브랜드관리번호", "brandMnno"]))
+    business_no = biz(first(row, ["사업자번호", "사업자등록번호", "brno"]))
+    if brand_id and business_no:
+        return ("brand-business", brand_id, business_no)
+    fallback = company_brand_key(row)
+    return fallback or ("ftc-row", unique)
+
+
+def my_brand_key(row, unique):
+    # The colleague's BrandDB already provides the normalized FTC connection key.
+    connection_key = brand_key(first(row, ["공정위 연결키"]))
+    if connection_key:
+        return ("brand", connection_key)
+    fallback = company_brand_key(row)
+    if fallback:
+        return fallback
+    internal_id = first(row, ["브랜드ID", "마이프차 브랜드ID", "id"])
+    return ("myfranchise-id", internal_id) if internal_id else ("my-row", unique)
+
+
+def deduplicate_ftc(df):
     groups = {}
     for i, row in enumerate(df.to_dict("records")):
-        groups.setdefault(record_key(row, i, myfranchise=myfranchise), []).append(row)
+        groups.setdefault(ftc_row_key(row, i), []).append(row)
     records = []
     for group in groups.values():
         merged = {}
@@ -66,7 +83,7 @@ def deduplicate(df, *, myfranchise=False):
             values = list(dict.fromkeys(str(r.get(col, "") or "").strip() for r in group if str(r.get(col, "") or "").strip()))
             if values:
                 merged[col] = " / ".join(values) if col in ("사업자상태", "비고") else values[0]
-        if not myfranchise and len(group) > 1:
+        if len(group) > 1:
             identity_fields = ("브랜드명", "가맹본부관리번호", "사업자등록번호", "가맹본부상호명")
             identity_conflict = any(
                 len({str(r.get(col, "") or "").strip() for r in group if str(r.get(col, "") or "").strip()}) > 1
@@ -78,6 +95,47 @@ def deduplicate(df, *, myfranchise=False):
                     merged["비고"] = f"{note} / 본부 확인필요".strip(" /")
         records.append(merged)
     return pd.DataFrame(records).fillna("")
+
+
+def deduplicate_myfranchise(df):
+    groups = {}
+    for i, row in enumerate(df.to_dict("records")):
+        groups.setdefault(my_brand_key(row, i), []).append(row)
+    return pd.DataFrame([
+        {col: next((str(row.get(col, "") or "").strip() for row in group
+                    if str(row.get(col, "") or "").strip()), "") for col in df.columns}
+        for group in groups.values()
+    ]).fillna("")
+
+
+def read_myfranchise(path):
+    if not os.path.exists(path):
+        raise SystemExit(f"마이프차 입력 파일이 없습니다: {path}")
+    if Path(path).suffix.lower() in (".xlsx", ".xlsm"):
+        return pd.read_excel(path, sheet_name="브랜드DB", dtype=str, engine="openpyxl").fillna("")
+    return pd.read_csv(path, dtype=str, encoding="utf-8-sig").fillna("")
+
+
+def canonicalize_myfranchise_columns(df):
+    aliases = {
+        "가맹점수(개)": "가맹점수",
+        "직영점수(개)": "직영점수",
+        "본사명": "가맹본부상호명",
+    }
+    for old, canonical in aliases.items():
+        if old not in df.columns:
+            continue
+        if canonical not in df.columns:
+            df = df.rename(columns={old: canonical})
+        else:
+            old_values = df[old].astype(str).str.strip()
+            current = df[canonical].astype(str).str.strip()
+            conflicts = (old_values != "") & (current != "") & (old_values != current)
+            if conflicts.any():
+                df.loc[conflicts, f"{canonical}(마이프차)"] = old_values[conflicts]
+            df[canonical] = current.where(current != "", old_values)
+            df = df.drop(columns=[old])
+    return df
 
 
 def build(ftc, mf):
@@ -99,30 +157,37 @@ def build(ftc, mf):
         else:
             mf["비고"] = [" / ".join(dict.fromkeys(x for x in (str(a).strip(), str(b).strip()) if x))
                            for a, b in zip(mf["비고"], hq_note)]
-    # Canonicalize brand-name headers so equal names appear once in the result.
+    # Canonicalize synonymous BrandDB columns before merging.
+    mf = canonicalize_myfranchise_columns(mf)
     if "브랜드명" not in ftc.columns and "brandNm" in ftc.columns:
         ftc = ftc.rename(columns={"brandNm": "브랜드명"})
     mf_brand = next((c for c in ("브랜드명", "브랜드", "name") if c in mf.columns), None)
     if mf_brand and mf_brand != "브랜드명":
         mf = mf.rename(columns={mf_brand: "브랜드명"})
-    ftc = deduplicate(ftc)
-    mf = deduplicate(mf, myfranchise=True)
+    input_ftc_count = len(ftc)
+    ftc = deduplicate_ftc(ftc)
+    mf = deduplicate_myfranchise(mf)
     ftc_records, mf_records = ftc.to_dict("records"), mf.to_dict("records")
 
     mf_index = {}
     for i, row in enumerate(mf_records):
-        key = record_key(row, i, myfranchise=True)
-        if key[0] in ("id", "fallback"):
+        connection_key = brand_key(first(row, ["공정위 연결키"]))
+        key = ("brand", connection_key) if connection_key else company_brand_key(row)
+        if key:
             mf_index.setdefault(key, []).append(i)
-    used_mf, pairs = set(), []
+    matched_mf, pairs = set(), []
     for i, frow in enumerate(ftc_records):
-        key = record_key(frow, i)
-        candidates = mf_index.get(key, []) if key[0] in ("id", "fallback") else []
-        mi = next((j for j in candidates if j not in used_mf), None)
+        brand_id = brand_key(first(frow, ["브랜드관리번호", "brandMnno"]))
+        key = ("brand", brand_id) if brand_id else None
+        candidates = mf_index.get(key, []) if key else []
+        if not candidates:
+            fallback = company_brand_key(frow)
+            candidates = mf_index.get(fallback, []) if fallback else []
+        mi = candidates[0] if candidates else None
         if mi is not None:
-            used_mf.add(mi)
+            matched_mf.add(mi)
         pairs.append((frow, mf_records[mi] if mi is not None else None))
-    pairs.extend((None, row) for i, row in enumerate(mf_records) if i not in used_mf)
+    pairs.extend((None, row) for i, row in enumerate(mf_records) if i not in matched_mf)
 
     rows = []
     for frow, mrow in pairs:
@@ -137,7 +202,10 @@ def build(ftc, mf):
                     row[f"{col}(마이프차)"] = mv
         row["출처"] = "공정위만" if frow and not mrow else "마이프차만" if mrow and not frow else "공정위+마이프차"
         rows.append(row)
-    return pd.DataFrame(rows).fillna("")
+    result = pd.DataFrame(rows).fillna("")
+    result.attrs["ftc_input_rows"] = input_ftc_count
+    result.attrs["ftc_rows_retained"] = len(ftc)
+    return result
 
 
 def upload_sheet(df, url):
@@ -169,23 +237,27 @@ def upload_sheet(df, url):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="준비된 ftc.csv와 myfranchise.csv를 통합")
+    ap = argparse.ArgumentParser(description="ftc.csv와 마이프차 BrandDB 탭을 통합")
     ap.add_argument("--ftc", default=os.path.join(config.OUTPUT_DIR, "ftc.csv"), help="공정위 입력 CSV")
-    ap.add_argument("--myfranchise", help="마이프차 CSV 입력 (기본 output/myfranchise.csv)")
+    ap.add_argument("--myfranchise", default=os.path.join(config.OUTPUT_DIR, "마이프차_전체갱신.xlsx"),
+                    help="마이프차 입력 XLSX/CSV (XLSX는 브랜드DB 탭 사용)")
     ap.add_argument("--apply", action="store_true", help="구글 시트의 '통합' 탭만 갱신")
     ap.add_argument("--url", default=config.GSHEET_SALES_URL, help="통합 탭이 있는 스프레드시트 URL")
     args = ap.parse_args()
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
-    ftc, mf_path = read_csv(args.ftc), args.myfranchise or os.path.join(config.OUTPUT_DIR, "myfranchise.csv")
-    mf = read_csv(mf_path)
+    ftc, mf_path = read_csv(args.ftc), args.myfranchise
+    mf = read_myfranchise(mf_path)
     result = build(ftc, mf)
+    if result.attrs.get("ftc_rows_retained") != len(ftc):
+        raise SystemExit(f"공정위 행 보존 오류: 입력 {len(ftc):,}행, 통합 {result.attrs.get('ftc_rows_retained', 0):,}행")
     stamp = dt.datetime.now()
     out = Path(config.OUTPUT_DIR)
     result.to_csv(out / "통합.csv", index=False, encoding="utf-8-sig")
     monthly = out / f"{stamp:%y}년 {stamp.month}월"
     monthly.mkdir(parents=True, exist_ok=True)
     result.to_excel(monthly / "통합.xlsx", index=False)
-    print(f"공정위 {len(ftc):,}행 ({args.ftc}), 마이프차 {len(mf):,}행 ({mf_path}) → 통합 {len(result):,}행")
+    print(f"공정위 입력 {len(ftc):,}행 → 통합에 {result.attrs['ftc_rows_retained']:,}행 보존; "
+          f"마이프차 BrandDB {len(mf):,}행 ({mf_path}) → 전체 통합 {len(result):,}행")
     print(f"CSV: {out / '통합.csv'} / 월별 엑셀: {monthly / '통합.xlsx'}")
     if args.apply:
         upload_sheet(result, args.url)
