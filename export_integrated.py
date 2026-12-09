@@ -149,7 +149,7 @@ RAW_MF_COLUMNS = ["업종 분류 원본", "창업비용 원본"]
 RENAMED = {"비고": "비고(본부 정리)"}
 # (기준 칸, 그 바로 뒤에 붙일 칸들): 관련 있는 칸을 나란히 둔다.
 PLACE_AFTER = [
-    ("마이프차", ["리드점수", "점수근거", "경쟁사"]),
+    ("마이프차", ["절대점수", "절대점수 등급", "상대점수", "상대점수 등급", "점수근거", "경쟁사"]),
     ("대표전화번호", ["담당자", "직책", "부서", "담당자연락처", "담당자 출처"]),
     ("사업자등록번호", ["사업자상태"]),
     ("가맹본부상호명", ["가맹본부상호명(마이프차)", "이전 가맹본부", "비고(본부 정리)"]),
@@ -398,7 +398,7 @@ def upload_sheet(df, url):
 
 
 def sheet_value(value):
-    """리드점수처럼 숫자로 둔 값은 숫자로 써서 시트에서 정렬·필터가 되게 하고, 나머지는 글자로"""
+    """절대점수·상대점수처럼 숫자로 둔 값은 숫자로 써서 시트에서 정렬·필터가 되게 하고, 나머지는 글자로"""
     if isinstance(value, (int, float)) and not isinstance(value, bool) and not pd.isna(value):
         return int(value) if float(value).is_integer() else float(value)
     return str(value or "")
@@ -501,8 +501,10 @@ def main():
     if args.apply and args.sales_xlsx:
         raise SystemExit("--sales-xlsx 는 미리보기 전용이에요. --apply 는 구글 시트에서 담당자를 읽어요")
     sales_contacts, mf_contacts, flags = score_leads.load_lead_inputs(args.url, args.sales_xlsx, required=args.apply)
-    result = score_leads.add_lead_scores(result, sales_contacts, mf_contacts, flags, score_leads.load_competitors())
-    score_leads.print_lead_summary(result)
+    tables, rule_source = score_leads.load_rule_tables(args.url, args.sales_xlsx, required=args.apply)
+    score_leads.check_rules(tables, set(result.columns) | set(score_leads.CONTACT_COLS))
+    result = score_leads.add_lead_scores(result, sales_contacts, mf_contacts, flags, score_leads.load_competitors(), tables)
+    score_leads.print_lead_summary(result, tables, rule_source)
     if result.attrs.get("ftc_rows_retained") != len(ftc):
         raise SystemExit(f"공정위 행 보존 오류: 입력 {len(ftc):,}행, 통합 {result.attrs.get('ftc_rows_retained', 0):,}행")
     stamp = dt.datetime.now()
@@ -510,6 +512,7 @@ def main():
     # 담당자 칸은 시트에만 쓰고 파일에는 남기지 않는다 (output 은 Actions 결과물로 올라감)
     saved = result.drop(columns=[c for c in score_leads.CONTACT_COLS if c in result.columns])
     saved.to_csv(out / "통합.csv", index=False, encoding="utf-8-sig")
+    score_leads.save_rules_used(tables, out / "scoring_rules_used.csv", rule_source)
     monthly = out / f"{stamp:%y}년 {stamp.month}월"
     monthly.mkdir(parents=True, exist_ok=True)
     saved.to_excel(monthly / "통합.xlsx", index=False)
