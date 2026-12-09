@@ -1,38 +1,44 @@
 """
-'통합' 탭의 리드 점수·경쟁사·담당자 칸을 만든다 (export_integrated.py 가 통합 탭을 만들 때 불러 씀)
+'통합' 탭의 리드 점수(v2)·경쟁사·담당자 칸을 만든다 (export_integrated.py 가 통합 탭을 만들 때 불러 씀)
 
-  python export_integrated.py                              # 미리보기: output/통합.csv 만 만들고 시트는 안 바꿈
-  python export_integrated.py --sales-xlsx 영업시트.xlsx    # 미리보기, 담당자를 내려받은 엑셀에서 읽음 (서비스 계정 키 없어도 됨)
-  python export_integrated.py --check-homepages --apply    # run_all.sh 9단계: 통합 탭을 새로 쓸 때 점수까지 같이 씀
+  py export_integrated.py --sales-xlsx 영업시트.xlsx    # 미리보기: output/통합.csv 만 만들고 시트는 안 바꿈
+  py export_integrated.py --check-homepages --apply    # run_all.sh 9단계: 통합 탭을 새로 쓸 때 점수까지 같이 씀
+
+점수 규칙은 코드에 적지 않고 시트 탭 3개에 적는다 (영업 시트와 같은 스프레드시트, 실행할 때마다 읽음)
+  '스코어링 기준'  그룹 | 그룹 배점 | No | 지표 | 참조 | 조건종류 | 조건 | 점수 | 설명
+                   참조 = 통합 탭 칸 이름, 코드가 계산하는 값은 [대괄호] (COMPUTED 참고)
+                   조건종류 5가지: 구간(20~100, 3~, ~12, 양 끝 포함) / 목록(쉼표, 하나와 같으면) /
+                                  포함(쉼표, 단어가 들어 있으면, 영어 대소문자 무시) / 있음 / 직책표
+                   같은 No에 줄이 여러 개면 위에서부터 보고 처음 걸린 줄 점수만. 아무것도 안 걸리면 0
+  '직책 점수'      직책(쉼표로 여러 개) | 점수 | 계열 | 비고. 여러 개 걸리면 가장 높은 점수.
+                   한글 직책 바로 뒤에 다른 한글이 붙으면 안 걸림('님·대우·급'은 예외): 대표번호 ✕, 대표이사 ○(이사)
+  '등급 기준'      등급 | 절대점수 이상 | 상대 상위 % 이하
+  탭이 없으면 --apply는 멈추고, 미리보기는 저장소 scoring/*_default.csv 로 계산하고 경고만 한다.
+  탭 내용이 잘못되면(참조 칸 없음, 조건종류 틀림, 숫자 못 읽음, 등급 경계 순서) 탭 이름·줄 번호를 알려주고 멈춘다.
+  이번 실행에 쓴 기준은 output/scoring_rules_used.csv 로 남긴다.
 
 붙는 칸 (자리는 export_integrated.PLACE_AFTER)
-  '마이프차' 칸 바로 뒤      리드점수 · 점수근거 · 경쟁사
+  '마이프차' 칸 바로 뒤      절대점수 · 절대점수 등급 · 상대점수 · 상대점수 등급 · 점수근거 · 경쟁사
   '대표전화번호' 칸 바로 뒤  담당자 · 직책 · 부서 · 담당자연락처 · 담당자 출처
-  통합 탭 줄 순서: 리드점수 높은 순, '대상 아님' 줄은 맨 아래
+  절대점수 = 합계를 0~100으로 자른 값(숫자) / 상대점수 = (1 + 나보다 합계가 높은 줄 수) ÷ 점수 대상 줄 수 × 100, 소수 2자리
+  점수근거 = 그룹별 소계. 예: 의사결정 15 + 연락 15 + 규모 18 + 업종 10 + 활동성 12 + 관계 -6(경쟁사 프담) = 64
+  줄 순서: 합계 높은 순, '대상 아님'은 맨 아래
+
+대상 아님 (점수 4칸 비우고 점수근거에 '대상 아님(사유)', 상대점수 계산에서도 뺌)
+  국세청 폐업자 / 국세청 휴업자 / 공정위 없음 + 마이프차 중단·종료 / 가맹점 1,000개 초과
 
 담당자 (이메일은 저장·기입하지 않는다: 정보통신망법 제50조의2, 팀 규칙)
   ① '0. 영업 시트' 브랜드관리번호 → ② 영업 시트에 브랜드관리번호가 없으면 사업자번호(본부 단위)
   → ③ '0-1. 마이프차 영업시트' 브랜드관리번호·마이프차 브랜드ID. '0-2' 탭은 읽지 않는다
   담당자 칸은 시트에만 쓰고 output 파일(통합.csv·월별 엑셀)에는 남기지 않는다 (Actions 결과물로 올라가므로)
 
-점수 기준 (최고 10점)
-  1) 직급 0~5   대표·임원 5 / 본부장급·Director 4 / 팀장·부장·차장·카페디렉터 3 / 과장·책임·SV·점포담당 2 /
-                대리·주임·사원 1 / 없음 0. 여러 개 적혀 있으면 높은 쪽
-  2) 연락 0~3   담당자 이름 + 담당자연락처 3 / 담당자연락처만 1 / 없음 0 (공정위 대표전화번호는 안 침)
-  3) 가맹점 +2  가맹점수 20~100개 (공정위 가맹점수, 없으면 마이프차 가맹점수)
-  4) 경쟁사 -2  '경쟁사' 칸에 경쟁사명이 있으면 감점, '-'면 0
-  대상 아님     리드점수는 비우고 점수근거에 '대상 아님(사유)': 국세청 폐업자 / 공정위 없음 + 마이프차 중단·종료 /
-                가맹점 1,000개 초과
-
-경쟁사 칸: 사용 중이면 경쟁사명(FC다움 / 프담 …), 아니면 '-'
-  competitors.csv (저장소에 같이 둠, 공개 홈페이지·보도자료 기준)
-    브랜드관리번호가 적힌 줄은 번호로만 짝을 맞춤 (이름이 같은 다른 본부 브랜드에 붙지 않게)
-    번호가 없는 줄만 사업자번호 → 브랜드명 → 가맹본부명으로 ((주)·띄어쓰기 무시), '대상 아님' 줄에는 이름으로 안 붙임
-    감점 칸이 N인 줄은 '경쟁사명(확인필요)'로 표시만 하고 감점 안 함
-  영업 시트에서 감점 빼는 경우
-    - 영업단계 '계약완료' / '납품&계산서' → 위솝 고객이라 감점 안 함
-    - 샵솔 가입가맹점 1개 이상 → 감점 안 함, 우대도 안 함 (점수근거에 '샵솔 가입가맹점 N개'만 남김)
+경쟁사 칸: 사용 중이면 경쟁사명(FC다움 / 프담 …), 확인 안 된 곳은 '경쟁사명(확인필요)', 아니면 '-'
+  competitors.csv: 브랜드관리번호가 적힌 줄은 번호로만, 없는 줄만 사업자번호 → 브랜드명 → 가맹본부명으로 찾음
+  [경쟁사 상태] = 사용(감점 Y) / 확인필요(감점 N) / -
+  영업 시트: [위솝 고객] = 영업단계 계약완료·납품&계산서 / [샵솔 가입] = 샵솔 가입가맹점 1개 이상
 """
+import collections
+import datetime as dt
 import os
 import re
 
@@ -46,22 +52,24 @@ SALES_HEADER_ROWS = (2, 3, 4)   # 영업 시트 머리글 행 (sync_sheet.HEADER
 
 CONTACT_COLS = ["담당자", "직책", "부서", "담당자연락처", "담당자 출처"]
 COMPETITOR_COL = "경쟁사"
-SCORE_COLS = ["리드점수", "점수근거"]
+SCORE_COLS = ["절대점수", "절대점수 등급", "상대점수", "상대점수 등급", "점수근거"]
 LEAD_COLS = SCORE_COLS + [COMPETITOR_COL]
-COMPETITOR_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "competitors.csv")
+HERE = os.path.dirname(os.path.abspath(__file__))
+COMPETITOR_FILE = os.path.join(HERE, "competitors.csv")
 NOT_TARGET = "대상 아님"
-
-# (점수, 한글 직책, 영어 직책) — 위에서부터 찾고, 처음 걸린 점수를 쓴다 (본부장이 부장보다 먼저)
-RANKS = [
-    (5, ["대표", "부대표", "이사", "상무", "전무", "부사장", "사장", "회장"], ["CEO", "COO", "CFO", "CTO", "FOUNDER"]),
-    (4, ["본부장", "사업부장", "실장"], ["DIRECTOR"]),
-    (3, ["팀장", "부장", "차장", "파트장", "총괄MD", "카페디렉터"], []),
-    (2, ["과장", "책임", "선임", "매니저", "슈퍼바이저", "슈퍼바이져", "프로", "점포담당"], ["SV", "MANAGER"]),
-    (1, ["대리", "주임", "사원"], []),
-]
-STORE_TARGET = (20, 100)
 STORE_TOO_MANY = 1000
 MF_STOPPED = ("중단", "종료")
+
+RULE_TABS = {"rules": "스코어링 기준", "titles": "직책 점수", "grades": "등급 기준"}
+RULE_COLS = {"rules": ["그룹", "그룹 배점", "No", "지표", "참조", "조건종류", "조건", "점수", "설명"],
+             "titles": ["직책", "점수", "계열", "비고"],
+             "grades": ["등급", "절대점수 이상", "상대 상위 % 이하"]}
+DEFAULT_RULE_FILES = {"rules": "scoring_rules_default.csv", "titles": "title_scores_default.csv",
+                      "grades": "grade_rules_default.csv"}
+DEFAULT_RULE_DIR = os.path.join(HERE, "scoring")
+KINDS = {"구간", "목록", "포함", "있음", "직책표"}
+COMPUTED = ["[담당자=대표자]", "[휴대폰]", "[가맹점수]", "[가맹점 증가율]", "[직영 비중]", "[업력]",
+            "[정보공개서 경과]", "[경쟁사 상태]", "[샵솔 가입]", "[위솝 고객]"]
 
 
 def clean(v):
@@ -73,19 +81,6 @@ def _keys():
     return biz, brand_key, name_key
 
 
-def rank_score(title):
-    """직책 글자 → (점수, 걸린 말). 한글 직책은 바로 뒤에 한글이 오면 안 걸림('님'은 예외)
-    예: '대표번호'·'프로모션팀'은 안 걸리고, '대표이사'는 '이사'로 5점"""
-    t = str(title or "").strip()
-    if not t:
-        return 0, ""
-    up = t.upper()
-    for score, ko, en in RANKS:
-        hit = next((k for k in ko if re.search(rf"{re.escape(k)}(?![가-힣]|$)|{re.escape(k)}(?=님|대우|급|$)", t)), None) or \
-              next((k for k in en if re.search(rf"(?<![A-Z]){k}(?![A-Z])", up)), None)
-        if hit:
-            return score, hit
-    return 0, ""
 
 
 def to_int(v):
@@ -250,10 +245,6 @@ def find_competitor(row, competitors, by_name=True):
     return text, any(found.values()), list(dict.fromkeys(hit))
 
 
-# ---------------------------------------------------------------------------
-# 점수
-# ---------------------------------------------------------------------------
-
 def store_count(row):
     n = to_int(row.get("가맹점수"))
     return n if n is not None else to_int(row.get("가맹점수(마이프차)"))
@@ -261,8 +252,11 @@ def store_count(row):
 
 def not_target_reasons(row):
     why = []
-    if str(row.get("사업자상태", "")).strip() == "폐업자":
+    status = str(row.get("사업자상태", "")).strip()
+    if status == "폐업자":
         why.append("폐업")
+    if status == "휴업자":
+        why.append("휴업")
     mf = str(row.get("마이프차", "")).strip()
     if row.get("공정위") == "없음" and any(w in mf for w in MF_STOPPED):
         why.append(f"공정위 없음·마이프차 {mf}")
@@ -272,40 +266,278 @@ def not_target_reasons(row):
     return why
 
 
-def score_row(row, contact, flag, comp_text, comp_penalty):
-    """→ (리드점수 int 또는 '', 점수근거)"""
-    rank, rank_word = rank_score(contact.get("직책", ""))
-    name, tel = contact.get("담당자", ""), contact.get("담당자연락처", "")
-    if name and tel:
-        reach, reach_why = 3, "담당자 이름+연락처"
-    elif tel:
-        reach, reach_why = 1, "담당자연락처만"
+# ---------------------------------------------------------------------------
+# 점수 기준 탭 3개
+# ---------------------------------------------------------------------------
+
+class RuleError(SystemExit):
+    pass
+
+
+def num(v):
+    s = re.sub(r"[,\s]", "", str(v if v is not None else ""))
+    try:
+        return float(s) if s else None
+    except ValueError:
+        return None
+
+
+def parse_range(text):
+    m = re.fullmatch(r"\s*(-?[\d.]*)\s*~\s*(-?[\d.]*)\s*", str(text))
+    if not m or not (m.group(1) or m.group(2)) or (m.group(1) and num(m.group(1)) is None) \
+            or (m.group(2) and num(m.group(2)) is None):
+        return None
+    return tuple(float(x) if x else None for x in m.groups())
+
+
+def table_from_values(values, kind):
+    """시트 get_all_values() 결과 → DataFrame (머리글 1행, 빈 줄 버림)"""
+    if not values:
+        return pd.DataFrame(columns=RULE_COLS[kind])
+    head = [str(h).strip() for h in values[0]]
+    rows = [r + [""] * (len(head) - len(r)) for r in values[1:]]
+    df = pd.DataFrame([r[:len(head)] for r in rows], columns=head, dtype=str).fillna("")
+    df = df.apply(lambda c: c.str.strip())
+    df["_줄"] = range(2, len(df) + 2)               # 시트 줄 번호 (머리글이 1)
+    return df[(df.drop(columns="_줄") != "").any(axis=1)].reset_index(drop=True)
+
+
+def load_rule_tables(url=None, sales_xlsx=None, required=False, default_dir=DEFAULT_RULE_DIR):
+    """→ {'rules','titles','grades': DataFrame}, 출처 글자
+    시트(또는 --sales-xlsx 엑셀)에 탭이 있으면 탭을, 없으면 저장소 기본 파일을 쓴다 (--apply 면 멈춤)"""
+    values, where = {}, ""
+    try:
+        if sales_xlsx:
+            tabs = pd.ExcelFile(sales_xlsx).sheet_names
+            for k, tab in RULE_TABS.items():
+                if tab in tabs:
+                    values[k] = xlsx_values(sales_xlsx, tab)
+            where = f"엑셀 {os.path.basename(sales_xlsx)}"
+        else:
+            from dotenv import load_dotenv
+            load_dotenv()
+            from sync_sheet import open_gsheet
+            sh, _ = open_gsheet(url)
+            names = {ws.title for ws in sh.worksheets()}
+            for k, tab in RULE_TABS.items():
+                if tab in names:
+                    values[k] = sh.worksheet(tab).get_all_values()
+            where = "구글 시트"
+    except Exception as e:  # noqa: BLE001
+        if required:
+            raise RuleError(f"점수 기준 탭을 읽지 못해 멈춤: {e}")
+        print(f"  [경고] 점수 기준 탭을 읽지 못함 ({type(e).__name__})")
+    missing = [RULE_TABS[k] for k in RULE_TABS if k not in values]
+    if missing and len(missing) < len(RULE_TABS):
+        raise RuleError(f"점수 기준 탭 중 일부만 있음: {', '.join(missing)} 없음 (3개 모두 있거나 모두 없어야 함)")
+    if missing:
+        if required:
+            raise RuleError(f"{where or '시트'}에 점수 기준 탭({', '.join(RULE_TABS.values())})이 없어 --apply를 멈춤")
+        print(f"  [경고] 점수 기준 탭이 없어 저장소 기본 기준(scoring/*_default.csv)으로 계산")
+        tables = {k: pd.read_csv(os.path.join(default_dir, f), dtype=str, encoding="utf-8-sig").fillna("")
+                  for k, f in DEFAULT_RULE_FILES.items()}
+        tables = {k: table_from_values([list(t.columns)] + t.values.tolist(), k) for k, t in tables.items()}
+        return tables, "저장소 기본 기준"
+    return {k: table_from_values(values[k], k) for k in RULE_TABS}, f"{where} 탭"
+
+
+def check_rules(tables, columns):
+    """문제가 있으면 탭 이름과 줄 번호를 알려주고 멈춤"""
+    errs = []
+    for k, cols in RULE_COLS.items():
+        lack = [c for c in cols if c not in tables[k].columns and c not in ("설명", "비고", "계열")]
+        if lack:
+            errs.append(f"'{RULE_TABS[k]}': 머리글 칸이 없음 {lack}")
+    if errs:
+        raise RuleError("점수 기준 탭 오류로 멈춤\n  " + "\n  ".join(errs))
+    for _, r in tables["rules"].iterrows():
+        at = f"'{RULE_TABS['rules']}' {r['_줄']}번째 줄"
+        ref, kind = r["참조"], r["조건종류"]
+        if ref not in columns and ref not in COMPUTED:
+            errs.append(f"{at}: 참조 칸 '{ref}'이 통합에 없음")
+        if kind not in KINDS:
+            errs.append(f"{at}: 조건종류 '{kind}'는 5가지(구간·목록·포함·있음·직책표)가 아님")
+        if kind == "구간" and parse_range(r["조건"]) is None:
+            errs.append(f"{at}: 구간 '{r['조건']}'을 숫자로 못 읽음")
+        if kind != "직책표" and num(r["점수"]) is None:
+            errs.append(f"{at}: 점수 '{r['점수']}'를 숫자로 못 읽음")
+        if num(r["No"]) is None:
+            errs.append(f"{at}: No '{r['No']}'를 숫자로 못 읽음")
+    for _, r in tables["titles"].iterrows():
+        if num(r["점수"]) is None:
+            errs.append(f"'{RULE_TABS['titles']}' {r['_줄']}번째 줄: 점수 '{r['점수']}'를 숫자로 못 읽음")
+    g = tables["grades"]
+    a, p = [num(x) for x in g["절대점수 이상"]], [num(x) for x in g["상대 상위 % 이하"]]
+    if not len(g):
+        errs.append(f"'{RULE_TABS['grades']}': 등급 줄이 없음")
+    elif None in a or None in p:
+        errs.append(f"'{RULE_TABS['grades']}': 숫자로 못 읽는 경계가 있음")
+    elif a != sorted(a, reverse=True) or p != sorted(p):
+        errs.append(f"'{RULE_TABS['grades']}': 경계가 순서대로가 아님 (절대점수는 내려가고, 상위 %는 올라가야 함)")
+    if errs:
+        raise RuleError("점수 기준 탭 오류로 멈춤\n  " + "\n  ".join(errs))
+
+
+def save_rules_used(tables, path, source):
+    parts = []
+    for k, t in tables.items():
+        parts.append(t.drop(columns="_줄").assign(**{"탭": RULE_TABS[k], "출처": source}))
+    pd.concat(parts, ignore_index=True).fillna("").to_csv(path, index=False, encoding="utf-8-sig")
+
+
+# ---------------------------------------------------------------------------
+# 점수 계산
+# ---------------------------------------------------------------------------
+
+def title_patterns(titles):
+    out = []
+    for _, r in titles.iterrows():
+        for word in [w.strip() for w in r["직책"].split(",") if w.strip()]:
+            if re.search(r"[가-힣]", word):
+                pat, upper = re.compile(rf"{re.escape(word)}(?![가-힣]|$)|{re.escape(word)}(?=님|대우|급|$)"), False
+            else:
+                pat, upper = re.compile(rf"(?<![A-Z]){re.escape(word.upper())}(?![A-Z])"), True
+            out.append((word, num(r["점수"]), pat, upper))
+    return out
+
+
+def title_score(text, patterns):
+    t = str(text or "").strip()
+    best = (0, "")
+    for word, score, pat, upper in patterns:
+        if t and pat.search(t.upper() if upper else t) and score > best[0]:
+            best = (score, word)
+    return best
+
+
+def _g(row, name):
+    return str(row.get(name, "") or "").strip()
+
+
+def parse_date(v):
+    d = re.sub(r"\D", "", str(v or ""))
+    try:
+        return dt.date(int(d[:4]), int(d[4:6]), int(d[6:8])) if len(d) >= 8 else None
+    except ValueError:
+        return None
+
+
+def find_flag(row, flags):
+    biz, brand_key, _ = _keys()
+    bz = biz(row.get("사업자등록번호"))
+    keys = [brand_key(row.get("브랜드관리번호")), brand_key(row.get("공정위 연결키")), f"biz:{bz}" if bz else ""]
+    return next((flags[k] for k in keys if k and k in flags), {})
+
+
+def computed_values(row, comp_state, flag, today):
+    """참조의 [대괄호] 값. 계산이 안 되면 None (그 지표는 0점)"""
+    person = re.sub(r"\s", "", _g(row, "담당자"))
+    bosses = [re.sub(r"\s", "", x) for x in re.split(r"[,/·&]|및", _g(row, "가맹본부대표자명"))]
+    ftc_n, mf_n = num(_g(row, "가맹점수")), num(_g(row, "가맹점수(마이프차)"))
+    if row.get("공정위") == "있음" and ftc_n:
+        growth = (mf_n / ftc_n - 1) * 100 if mf_n is not None else 0.0   # 마이프차 칸이 비면 같다는 뜻
     else:
-        reach, reach_why = 0, "담당자연락처 없음"
-    stores = store_count(row)
-    store = 2 if stores is not None and STORE_TARGET[0] <= stores <= STORE_TARGET[1] else 0
-    is_customer, shopsol = flag.get("고객", False), flag.get("샵솔", 0)
-    comp = -2 if comp_penalty and not is_customer and not shopsol else 0
-
-    why = [f"직급 {rank_word}({rank})" if rank else "직급 없음(0)", f"{reach_why}({reach})"]
-    if store:
-        why.append(f"가맹점 {stores:,}개(+2)")
-    if comp:
-        why.append(f"경쟁사 {comp_text}(-2)")
-    elif comp_text not in ("", "-"):
-        why.append(f"경쟁사 {comp_text}(감점 안 함)")
-    if is_customer:
-        why.append("위솝 고객(영업단계)")
-    if shopsol:
-        why.append(f"샵솔 가입가맹점 {shopsol}개")
-    return rank + reach + store + comp, " + ".join(why)
+        growth = None
+    direct, total = num(_g(row, "직영점수")), num(_g(row, "전체가맹점직영점수"))
+    start = parse_date(_g(row, "가맹사업개시일자")) or parse_date(_g(row, "가맹사업시작일(사이트값)"))
+    upd = parse_date(_g(row, "정보공개서갱신일"))
+    return {
+        "[담당자=대표자]": "예" if person and person in bosses else "",
+        "[휴대폰]": "예" if re.match(r"01[016789]", re.sub(r"[\s\-.()]", "", _g(row, "담당자연락처"))) else "",
+        "[가맹점수]": store_count(row),
+        "[가맹점 증가율]": growth,
+        "[직영 비중]": direct / total * 100 if direct is not None and total else None,
+        "[업력]": (today - start).days / 365.25 if start else None,
+        "[정보공개서 경과]": (today - upd).days / 30.44 if upd else None,
+        "[경쟁사 상태]": comp_state,
+        "[샵솔 가입]": "예" if flag.get("샵솔") else "",
+        "[위솝 고객]": "예" if flag.get("고객") else "",
+    }
 
 
-def add_lead_scores(result, sales_contacts, mf_contacts, flags, competitors):
-    """통합 표에 담당자·경쟁사·리드점수·점수근거 칸을 붙이고, 리드점수 높은 순(대상 아님은 맨 아래)으로 줄을 정렬"""
+def hit(rule, value):
+    kind = rule["조건종류"]
+    s = str(value if value is not None else "").strip()
+    if kind == "있음":
+        return s != ""
+    if kind == "구간":
+        v = value if isinstance(value, (int, float)) else num(value)
+        lo, hi = rule["_range"]
+        return v is not None and (lo is None or v >= lo) and (hi is None or v <= hi)
+    words = [w.strip() for w in rule["조건"].split(",") if w.strip()]
+    if kind == "목록":
+        return s in words
+    if kind == "포함":
+        return bool(s) and any(w.upper() in s.upper() for w in words)
+    return False
+
+
+class Scorer:
+    def __init__(self, tables, today=None):
+        self.rules = tables["rules"].copy()
+        self.rules["_range"] = [parse_range(c) if k == "구간" else None
+                                for k, c in zip(self.rules["조건종류"], self.rules["조건"])]
+        self.titles = title_patterns(tables["titles"])
+        self.grades = [(r["등급"], num(r["절대점수 이상"]), num(r["상대 상위 % 이하"])) for _, r in tables["grades"].iterrows()]
+        self.groups = list(dict.fromkeys(self.rules["그룹"]))
+        self.by_no = [(no, rs.to_dict("records")) for no, rs in self.rules.groupby("No", sort=False)]
+        self.today = today or dt.date.today()
+        self.stats = {"hits": collections.Counter(), "no_title": collections.Counter(),
+                      "miss": collections.defaultdict(collections.Counter)}
+
+    def score(self, row, comp_text, comp_state, flag):
+        """→ (합계, 점수근거)"""
+        vals = {**row, **computed_values(row, comp_state, flag, self.today)}
+        sub = dict.fromkeys(self.groups, 0.0)
+        notes = collections.defaultdict(list)
+        for no, rs in self.by_no:
+            got = False
+            for r in rs:
+                if r["조건종류"] == "직책표":
+                    sc, _ = title_score(vals.get(r["참조"]), self.titles)
+                    if _g(vals, r["참조"]) and not sc:
+                        self.stats["no_title"][_g(vals, r["참조"])] += 1
+                    if sc:
+                        sub[r["그룹"]] += sc
+                        got = True
+                    break
+                if hit(r, vals.get(r["참조"])):
+                    sub[r["그룹"]] += num(r["점수"])
+                    got = True
+                    if r["참조"] == "[경쟁사 상태]":
+                        notes[r["그룹"]].append(f"경쟁사 {comp_text}")
+                    elif r["참조"].startswith("["):
+                        if r["참조"] in ("[샵솔 가입]", "[위솝 고객]"):
+                            notes[r["그룹"]].append(r["지표"])
+                    break
+            if got:
+                self.stats["hits"][no] += 1
+            else:
+                for r in rs:
+                    if r["조건종류"] in ("목록", "포함") and not r["참조"].startswith("["):
+                        v = _g(vals, r["참조"])
+                        if v:
+                            self.stats["miss"][r["참조"]][v] += 1
+        total = sum(sub.values())
+        fmt = lambda x: f"{x:g}"
+        parts = [f"{gname} {fmt(v)}" + (f"({', '.join(notes[gname])})" if notes[gname] else "") for gname, v in sub.items()]
+        shown = max(0.0, min(100.0, total))
+        why = " + ".join(parts) + f" = {fmt(total)}" + (f" (절대점수는 {fmt(shown)})" if shown != total else "")
+        return total, why
+
+    def grade_abs(self, v):
+        return next((gr for gr, a, _ in self.grades if v >= a), self.grades[-1][0])
+
+    def grade_rel(self, pct):
+        return next((gr for gr, _, p in self.grades if pct <= p), self.grades[-1][0])
+
+
+def add_lead_scores(result, sales_contacts, mf_contacts, flags, competitors, tables, today=None):
+    """통합 표에 담당자·점수 4칸·점수근거·경쟁사 칸을 붙이고, 합계 높은 순(대상 아님은 맨 아래)으로 줄을 정렬"""
     biz, brand_key, _ = _keys()
     attrs = dict(result.attrs)
-    recs, used = [], set()
+    scorer = Scorer(tables, today)
+    recs, totals, used = [], [], set()
     for row in result.to_dict("records"):
         bkeys = [brand_key(row.get("브랜드관리번호")), brand_key(row.get("공정위 연결키"))]
         mkeys = bkeys + [f"mf:{row.get('브랜드ID')}" if str(row.get("브랜드ID", "")).strip() else ""]
@@ -313,54 +545,103 @@ def add_lead_scores(result, sales_contacts, mf_contacts, flags, competitors):
         biz_key = f"biz:{bz}" if bz else ""
         contact = next((sales_contacts[k] for k in bkeys + [biz_key] if k and k in sales_contacts), None) or \
                   next((mf_contacts[k] for k in mkeys if k and k in mf_contacts), {})
-        flag = next((flags[k] for k in bkeys + [biz_key] if k and k in flags), {})
         reasons = not_target_reasons(row)
-        comp_text, comp_pen, hit = find_competitor(row, competitors, by_name=not reasons)
-        used.update(hit)
+        comp_text, _, hit_ids = find_competitor(row, competitors, by_name=not reasons)
+        used.update(hit_ids)
+        rec = {c: contact.get(c, "") for c in CONTACT_COLS}
         if reasons:
-            score, why = "", f"{NOT_TARGET}({', '.join(reasons)})"
+            total, why = None, f"{NOT_TARGET}({', '.join(reasons)})"
         else:
-            score, why = score_row(row, contact, flag, comp_text, comp_pen)
-        recs.append({**{c: contact.get(c, "") for c in CONTACT_COLS},
-                     "리드점수": score, "점수근거": why, COMPETITOR_COL: comp_text})
+            comp_rows = [competitors["rows"][i] for i in hit_ids]
+            state = "사용" if any(c["_감점"] for c in comp_rows) else "확인필요" if comp_rows else "-"
+            total, why = scorer.score({**row, **rec}, comp_text, state, find_flag(row, flags))
+        totals.append(total)
+        recs.append({**rec, "점수근거": why, COMPETITOR_COL: comp_text})
     add = pd.DataFrame(recs, index=result.index, dtype=object)
+    for c in ["절대점수", "절대점수 등급", "상대점수", "상대점수 등급"]:
+        add[c] = pd.Series([""] * len(add), index=add.index, dtype=object)
+    tot = pd.Series(totals, index=result.index, dtype=object)
+    target = tot.notna()
+    n = int(target.sum())
+    if n:
+        t = tot[target].astype(float)
+        pct = (t.rank(method="min", ascending=False) / n * 100).round(2)      # 1 + 나보다 높은 줄 수
+        add.loc[target, "절대점수"] = [int(round(max(0.0, min(100.0, v)))) for v in t]
+        add.loc[target, "절대점수 등급"] = [scorer.grade_abs(max(0.0, min(100.0, v))) for v in t]
+        add.loc[target, "상대점수"] = [float(v) for v in pct]
+        add.loc[target, "상대점수 등급"] = [scorer.grade_rel(v) for v in pct]
     out = pd.concat([result.drop(columns=[c for c in add.columns if c in result.columns]), add], axis=1)
-    target = out["리드점수"] != ""
-    order = sorted(range(len(out)), key=lambda i: (not target.iat[i], -(out["리드점수"].iat[i] if target.iat[i] else 0)))
+    order = sorted(range(len(out)), key=lambda i: (not target.iat[i], -(float(tot.iat[i]) if target.iat[i] else 0)))
     from export_integrated import arrange_columns
     out = out.iloc[order].reset_index(drop=True)
     out = out[arrange_columns(out.columns)]
     groups = attrs.get("column_groups", {})
     attrs["column_groups"] = {**groups, "ftc": [*groups.get("ftc", []), *LEAD_COLS, *CONTACT_COLS]}
     attrs["unmatched_competitors"] = [r for i, r in enumerate(competitors["rows"]) if i not in used]
+    attrs["lead_stats"] = scorer.stats
+    attrs["lead_totals"] = [tot.iat[i] for i in order]
     out.attrs.update(attrs)
     return out
 
 
-def print_lead_summary(df):
-    """미리보기용 요약: 구간별 결과 + 통합에 안 붙은 경쟁사 목록"""
-    target = df["리드점수"] != ""
-    mf = df.get("마이프차", pd.Series([""] * len(df))).astype(str)
-    segments = [
-        ("공정위 있음", (df["공정위"] == "있음") & target),
-        ("공정위 없음·마이프차 진행중", (df["공정위"] == "없음") & (mf == "진행중") & target),
-        ("대상 아님 - 폐업", df["점수근거"].str.contains(r"대상 아님\(.*폐업", regex=True)),
-        ("대상 아님 - 마이프차 중단·종료", df["점수근거"].str.contains("마이프차 ", regex=False) & ~target),
-        ("대상 아님 - 가맹점 1,000개 초과", df["점수근거"].str.contains(r"대상 아님\(.*가맹점", regex=True)),
-        ("대상 아님 전체", ~target),
-    ]
-    print(f"\n리드 점수: 통합 {len(df):,}줄 / 점수 낸 줄 {int(target.sum()):,} / 대상 아님 {int((~target).sum()):,}")
-    for name, m in segments:
-        part = df[m]
-        scored = pd.to_numeric(part["리드점수"], errors="coerce").dropna()
-        dist = scored.astype(int).value_counts().sort_index(ascending=False).to_dict()
-        print(f"  [{name}] {len(part):,}줄 · 담당자 이름 {int((part['담당자'] != '').sum()):,} · "
-              f"담당자연락처 {int((part['담당자연락처'] != '').sum()):,} · "
-              f"경쟁사 표시 {int((part[COMPETITOR_COL] != '-').sum()):,}" + (f" · 점수 {dist}" if dist else ""))
-    print(f"  경쟁사 칸: {df[COMPETITOR_COL].value_counts().to_dict()}")
-    top = df[target].head(5)
-    for _, r in top.iterrows():
-        print(f"    상위 예) {r.get('브랜드명', '')} {r['리드점수']}점 = {r['점수근거']}")
+# ---------------------------------------------------------------------------
+# 미리보기 출력
+# ---------------------------------------------------------------------------
+
+def print_lead_summary(df, tables, source):
+    rules, titles = tables["rules"], tables["titles"]
+    stats = df.attrs.get("lead_stats", {"hits": {}, "no_title": {}, "miss": {}})
+    print(f"\n[점수 기준] {source}: 지표 {rules['No'].nunique()}개 / 조건 {len(rules)}줄 / 직책 점수 {len(titles)}줄")
+    top_title = max(num(x) for x in titles["점수"]) if len(titles) else 0
+    for gname, part in rules.groupby("그룹", sort=False):
+        mx = sum(top_title if (rs["조건종류"] == "직책표").any() else max(0.0, max(num(x) for x in rs["점수"]))
+                 for _, rs in part.groupby("No", sort=False))
+        target = num(part["그룹 배점"].iloc[0])
+        print(f"  {gname}: 최고점 합계 {mx:g} / 그룹 배점 {format(target, 'g') if target is not None else '-'}"
+              + ("" if target is None or mx == target else "  ← 안 맞음"))
+
+    t = df[df["절대점수"] != ""]
+    print(f"\n리드 점수: 통합 {len(df):,}줄 / 점수 대상 {len(t):,} / 대상 아님 {len(df) - len(t):,}")
+    if not len(t):
+        return
+    sc = t["절대점수"].astype(int)
+    print(f"  절대점수 평균 {sc.mean():.1f} / 최고 {sc.max()} / 최저 {sc.min()}")
+    for label, part in (("담당자 있음", t[t["담당자"] != ""]), ("담당자 없음", t[t["담당자"] == ""])):
+        if len(part):
+            s = part["절대점수"].astype(int)
+            print(f"  {label} {len(part):,}줄: 평균 {s.mean():.1f}, 최고 {s.max()}")
+    nt = df[df["절대점수"] == ""]["점수근거"]
+    for w in ("폐업", "휴업", "마이프차", "가맹점"):
+        print(f"  대상 아님 - {w}: {int(nt.str.contains(w).sum()):,}줄")
+
+    print("\n[절대점수 분포 (10점 단위)]")
+    bins = pd.cut(sc, bins=list(range(0, 100, 10)) + [101], right=False)
+    for b, n in bins.value_counts().sort_index(ascending=False).items():
+        bar = "#" * max(1, round(n / len(t) * 60)) if n else ""
+        print(f"  {int(b.left):>3}~{int(min(b.right, 101)) - 1:<3} {n:>6,}  {bar}")
+    for col in ("절대점수 등급", "상대점수 등급"):
+        vc = t[col].value_counts()
+        grades = [r["등급"] for _, r in tables["grades"].iterrows()]
+        print(f"\n[{col}] " + " / ".join(f"{gr} {int(vc.get(gr, 0)):,}" for gr in grades))
+        for gr in grades:
+            s = t[t[col] == gr]["절대점수"].astype(int)
+            if len(s):
+                print(f"    {gr}: 절대점수 {s.min()}~{s.max()}")
+
+    print("\n[지표별 점수 받은 줄 수] (0줄이면 조건이 잘못 적혔을 수 있음)")
+    for no, rs in rules.groupby("No", sort=False):
+        n = stats["hits"].get(no, 0)
+        print(f"  {no:>2}. {rs['지표'].iloc[0]:<12} {n:>6,}" + ("  ← 0줄" if n == 0 else ""))
+    print("\n[직책표에 없어서 0점 처리된 직책]")
+    print("  " + (", ".join(f"{k}({v})" for k, v in collections.Counter(stats["no_title"]).most_common()) or "없음"))
+    print("\n[조건에 안 걸린 값 상위 10개] (오타·표기 차이 찾기용)")
+    for ref, c in stats["miss"].items():
+        print(f"  {ref}: " + ", ".join(f"{k}({v:,})" for k, v in c.most_common(10)))
+    print("\n[상위 10곳]")
+    for _, r in t.head(10).iterrows():
+        print(f"  {r.get('브랜드명', '')} | 절대 {r['절대점수']}({r['절대점수 등급']}) | "
+              f"상위 {r['상대점수']}%({r['상대점수 등급']}) | {r['점수근거']}")
+    print(f"\n  경쟁사 칸: {df[COMPETITOR_COL].value_counts().to_dict()}")
     miss = df.attrs.get("unmatched_competitors", [])
     print(f"  통합에 안 붙은 경쟁사 목록 줄 {len(miss)}개:")
     for r in miss:
