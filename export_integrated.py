@@ -501,7 +501,7 @@ def main():
     if args.apply and args.sales_xlsx:
         raise SystemExit("--sales-xlsx 는 미리보기 전용이에요. --apply 는 구글 시트에서 담당자를 읽어요")
     sales_contacts, mf_contacts, flags = score_leads.load_lead_inputs(args.url, args.sales_xlsx, required=args.apply)
-    tables, rule_source = score_leads.load_rule_tables(args.url, args.sales_xlsx, required=args.apply)
+    tables, rule_source, rule_tabs_made = score_leads.load_rule_tables(args.url, args.sales_xlsx, required=args.apply)
     score_leads.check_rules(tables, set(result.columns) | set(score_leads.CONTACT_COLS))
     result = score_leads.add_lead_scores(result, sales_contacts, mf_contacts, flags, score_leads.load_competitors(), tables)
     score_leads.print_lead_summary(result, tables, rule_source)
@@ -521,6 +521,11 @@ def main():
     print(f"CSV: {out / '통합.csv'} / 월별 엑셀: {monthly / '통합.xlsx'}")
     if args.apply:
         upload_sheet(result, args.url)
+        if rule_tabs_made:
+            # 통합 탭이 '0-2' 옆으로 옮겨진 뒤에 놓아야 바로 오른쪽에 붙는다
+            from sync_sheet import open_gsheet
+            score_leads.place_rule_tabs(open_gsheet(args.url)[0])
+            print("점수 기준 탭 3개를 '통합' 탭 바로 오른쪽에 놓음")
 
 
 if __name__ == "__main__":

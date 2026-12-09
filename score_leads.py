@@ -13,7 +13,8 @@
   '직책 점수'      직책(쉼표로 여러 개) | 점수 | 계열 | 비고. 여러 개 걸리면 가장 높은 점수.
                    한글 직책 바로 뒤에 다른 한글이 붙으면 안 걸림('님·대우·급'은 예외): 대표번호 ✕, 대표이사 ○(이사)
   '등급 기준'      등급 | 절대점수 이상 | 상대 상위 % 이하
-  탭이 없으면 --apply는 멈추고, 미리보기는 저장소 scoring/*_default.csv 로 계산하고 경고만 한다.
+  탭이 하나도 없으면 --apply는 저장소 scoring/*_default.csv 로 탭 3개를 '통합' 탭 바로 오른쪽에 만들고 그 탭을 읽는다.
+  이미 있는 탭은 절대 덮어쓰지 않는다(회사가 고친 값 보호). 미리보기는 시트를 바꾸지 않고 기본 기준으로 계산한다.
   탭 내용이 잘못되면(참조 칸 없음, 조건종류 틀림, 숫자 못 읽음, 등급 경계 순서) 탭 이름·줄 번호를 알려주고 멈춘다.
   이번 실행에 쓴 기준은 output/scoring_rules_used.csv 로 남긴다.
 
@@ -302,10 +303,70 @@ def table_from_values(values, kind):
     return df[(df.drop(columns="_줄") != "").any(axis=1)].reset_index(drop=True)
 
 
+def read_default_rules(default_dir=DEFAULT_RULE_DIR):
+    """저장소 기본 기준 → {'rules','titles','grades': 글자 2차원 목록(머리글 포함)}"""
+    out = {}
+    for k, f in DEFAULT_RULE_FILES.items():
+        t = pd.read_csv(os.path.join(default_dir, f), dtype=str, encoding="utf-8-sig").fillna("")
+        out[k] = [list(t.columns)] + t.values.tolist()
+    return out
+
+
+NUMBER_RULE_COLS = {"그룹 배점", "No", "점수", "절대점수 이상", "상대 상위 % 이하"}
+
+
+def _cell(col, v):
+    """탭에 쓸 값: 숫자 칸은 숫자로(시트에서 고치기 쉽게), 나머지는 글자 그대로"""
+    if col in NUMBER_RULE_COLS and num(v) is not None:
+        x = num(v)
+        return int(x) if x.is_integer() else x
+    return v
+
+
+def create_rule_tabs(sh, default_dir=DEFAULT_RULE_DIR):
+    """시트에 점수 기준 탭 3개를 저장소 기본 기준으로 만든다. 이미 있는 탭은 건드리지 않는다.
+    → {종류: 만든 탭의 get_all_values()}"""
+    names = {ws.title for ws in sh.worksheets()}
+    defaults, made = read_default_rules(default_dir), {}
+    for k, tab in RULE_TABS.items():
+        if tab in names:
+            raise RuleError(f"'{tab}' 탭이 이미 있어 새로 만들지 않음 (덮어쓰기 방지)")
+        head, *rows = defaults[k]
+        values = [head] + [[_cell(c, v) for c, v in zip(head, r)] for r in rows]
+        ws = sh.add_worksheet(title=tab, rows=len(values) + 30, cols=len(head))
+        ws.update(values, "A1", value_input_option="RAW")
+        sh.batch_update({"requests": [
+            {"updateSheetProperties": {"properties": {"sheetId": ws.id, "gridProperties": {"frozenRowCount": 1}},
+                                       "fields": "gridProperties.frozenRowCount"}},
+            {"repeatCell": {"range": {"sheetId": ws.id, "startRowIndex": 0, "endRowIndex": 1},
+                            "cell": {"userEnteredFormat": {"backgroundColor": {"red": 0.85, "green": 0.85, "blue": 0.85},
+                                                           "textFormat": {"bold": True}}},
+                            "fields": "userEnteredFormat(backgroundColor,textFormat.bold)"}},
+        ]})
+        made[k] = ws.get_all_values()
+        print(f"  '{tab}' 탭을 저장소 기본 기준으로 새로 만듦 ({len(rows)}줄)")
+    return made
+
+
+def place_rule_tabs(sh, after="통합"):
+    """점수 기준 탭 3개를 '통합' 탭 바로 오른쪽에 차례로 놓는다 (새로 만든 실행에서만 부름)"""
+    prev = after
+    for tab in RULE_TABS.values():
+        sheets = {ws.title: ws for ws in sh.worksheets()}      # 옮길 때마다 최신 순서로 다시 읽음
+        if prev not in sheets or tab not in sheets:
+            return
+        # 인덱스는 옮기기 전 기준이라, 앞에서 오든 뒤에서 오든 +1이면 바로 오른쪽에 놓인다.
+        sh.batch_update({"requests": [{"updateSheetProperties": {
+            "properties": {"sheetId": sheets[tab].id, "index": sheets[prev].index + 1}, "fields": "index"}}]})
+        prev = tab
+
+
 def load_rule_tables(url=None, sales_xlsx=None, required=False, default_dir=DEFAULT_RULE_DIR):
-    """→ {'rules','titles','grades': DataFrame}, 출처 글자
-    시트(또는 --sales-xlsx 엑셀)에 탭이 있으면 탭을, 없으면 저장소 기본 파일을 쓴다 (--apply 면 멈춤)"""
-    values, where = {}, ""
+    """→ ({'rules','titles','grades': DataFrame}, 출처 글자, 이번에 탭을 새로 만들었는지)
+    시트(또는 --sales-xlsx 엑셀)에 탭이 있으면 탭을 읽는다.
+    탭이 하나도 없으면: --apply 는 저장소 기본 기준으로 탭 3개를 만든 뒤 그 탭을 읽고,
+    미리보기는 시트를 바꾸지 않고 저장소 기본 기준으로 계산한다."""
+    values, where, sh = {}, "", None
     try:
         if sales_xlsx:
             tabs = pd.ExcelFile(sales_xlsx).sheet_names
@@ -332,13 +393,16 @@ def load_rule_tables(url=None, sales_xlsx=None, required=False, default_dir=DEFA
         raise RuleError(f"점수 기준 탭 중 일부만 있음: {', '.join(missing)} 없음 (3개 모두 있거나 모두 없어야 함)")
     if missing:
         if required:
-            raise RuleError(f"{where or '시트'}에 점수 기준 탭({', '.join(RULE_TABS.values())})이 없어 --apply를 멈춤")
-        print(f"  [경고] 점수 기준 탭이 없어 저장소 기본 기준(scoring/*_default.csv)으로 계산")
-        tables = {k: pd.read_csv(os.path.join(default_dir, f), dtype=str, encoding="utf-8-sig").fillna("")
-                  for k, f in DEFAULT_RULE_FILES.items()}
-        tables = {k: table_from_values([list(t.columns)] + t.values.tolist(), k) for k, t in tables.items()}
-        return tables, "저장소 기본 기준"
-    return {k: table_from_values(values[k], k) for k in RULE_TABS}, f"{where} 탭"
+            if sh is None:
+                raise RuleError(f"{where or '시트'}에 점수 기준 탭이 없고 만들 수도 없어 --apply를 멈춤")
+            print(f"  점수 기준 탭({', '.join(RULE_TABS.values())})이 없어 저장소 기본 기준으로 만듦")
+            made = create_rule_tabs(sh, default_dir)
+            return {k: table_from_values(made[k], k) for k in RULE_TABS}, "구글 시트 탭(이번에 새로 만듦)", True
+        print(f"  [경고] 점수 기준 탭이 없어 저장소 기본 기준(scoring/*_default.csv)으로 계산"
+              f"{' (--apply 때 이 기준으로 탭을 만듦)' if not sales_xlsx else ''}")
+        defaults = read_default_rules(default_dir)
+        return {k: table_from_values(defaults[k], k) for k in RULE_TABS}, "저장소 기본 기준", False
+    return {k: table_from_values(values[k], k) for k in RULE_TABS}, f"{where} 탭", False
 
 
 def check_rules(tables, columns):
